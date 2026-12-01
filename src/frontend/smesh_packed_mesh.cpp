@@ -45,8 +45,8 @@ public:
   SharedBuffer<ptrdiff_t> n_shared;
   SharedBuffer<ptrdiff_t> ghost_ptr;
   SharedBuffer<idx_t> ghost_idx;
-  SharedBuffer<ptrdiff_t> ghost_reduce_ptr;
-  SharedBuffer<ptrdiff_t> ghost_reduce_idx;
+  SharedBuffer<count_t> ghost_reduce_ptr;
+  SharedBuffer<count_t> ghost_reduce_idx;
   SharedBuffer<idx_t> ghost_reduce_dest;
 
   int write(const Path &path) const {
@@ -65,8 +65,9 @@ public:
     ghost_ptr->to_file(path / ("ghost_ptr." + ptrdiff_ext));
     ghost_idx->to_file(path / ("ghost_idx." + std::string(TypeToString<idx_t>::value())));
     if (ghost_reduce_ptr) {
-      ghost_reduce_ptr->to_file(path / ("ghost_reduce_ptr." + ptrdiff_ext));
-      ghost_reduce_idx->to_file(path / ("ghost_reduce_idx." + ptrdiff_ext));
+      const std::string count_ext = std::string(TypeToString<count_t>::value());
+      ghost_reduce_ptr->to_file(path / ("ghost_reduce_ptr." + count_ext));
+      ghost_reduce_idx->to_file(path / ("ghost_reduce_idx." + count_ext));
       ghost_reduce_dest->to_file(path / ("ghost_reduce_dest." + std::string(TypeToString<idx_t>::value())));
     }
     return SMESH_SUCCESS;
@@ -360,6 +361,13 @@ public:
     const ptrdiff_t n_entries = ghost_ptr->data()[n_packs];
     auto d_ghost_idx = ghost_idx->data();
 
+    // ghost_reduce_ptr and ghost_reduce_idx hold values in [0, n_entries].
+    if (n_entries > (ptrdiff_t)std::numeric_limits<count_t>::max()) {
+      SMESH_ERROR("PackedMesh: %ld ghost entries do not fit count_t; configure "
+                  "SMESH_COUNT_TYPE=int64\n",
+                  (long)n_entries);
+    }
+
     std::vector<std::pair<idx_t, ptrdiff_t>> pairs((size_t)n_entries);
     for (ptrdiff_t j = 0; j < n_entries; ++j) {
       pairs[(size_t)j] = std::make_pair(d_ghost_idx[j], j);
@@ -375,8 +383,8 @@ public:
       }
     }
 
-    ghost_reduce_ptr = smesh::create_host_buffer<ptrdiff_t>(n_dest + 1);
-    ghost_reduce_idx = smesh::create_host_buffer<ptrdiff_t>(n_entries);
+    ghost_reduce_ptr = smesh::create_host_buffer<count_t>(n_dest + 1);
+    ghost_reduce_idx = smesh::create_host_buffer<count_t>(n_entries);
     ghost_reduce_dest = smesh::create_host_buffer<idx_t>(n_dest);
 
     auto d_ptr = ghost_reduce_ptr->data();
@@ -390,10 +398,10 @@ public:
       const idx_t dest = pairs[(size_t)j].first;
       d_dest[row] = dest;
       while (j < n_entries && pairs[(size_t)j].first == dest) {
-        d_idx[pos++] = pairs[(size_t)j].second;
+        d_idx[pos++] = (count_t)pairs[(size_t)j].second;
         ++j;
       }
-      d_ptr[++row] = pos;
+      d_ptr[++row] = (count_t)pos;
     }
   }
 };
@@ -642,13 +650,13 @@ const SharedBuffer<idx_t> & PackedMesh<pack_idx_t>::ghost_idx(const int block_id
 }
 
 template <typename pack_idx_t>
-const SharedBuffer<ptrdiff_t> &
+const SharedBuffer<count_t> &
 PackedMesh<pack_idx_t>::ghost_reduce_ptr(const int block_idx) const {
   return impl_->blocks[block_idx]->ghost_reduce_ptr;
 }
 
 template <typename pack_idx_t>
-const SharedBuffer<ptrdiff_t> &
+const SharedBuffer<count_t> &
 PackedMesh<pack_idx_t>::ghost_reduce_idx(const int block_idx) const {
   return impl_->blocks[block_idx]->ghost_reduce_idx;
 }

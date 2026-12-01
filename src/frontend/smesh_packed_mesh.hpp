@@ -42,8 +42,10 @@ namespace smesh {
         /// CSR gather graph for atomics-free ghost reduction (two-pass apply).
         /// Row r reduces into global dof ghost_reduce_dest()[r] by summing
         /// ghost buffer slots ghost_reduce_idx()[ghost_reduce_ptr()[r] .. ghost_reduce_ptr()[r+1]).
-        const SharedBuffer<ptrdiff_t> &    ghost_reduce_ptr(const int block_idx) const;
-        const SharedBuffer<ptrdiff_t> &    ghost_reduce_idx(const int block_idx) const;
+        /// Both index into the ghost buffer, so they are count_t: the build fails if the
+        /// number of ghost entries does not fit (configure SMESH_COUNT_TYPE=int64).
+        const SharedBuffer<count_t> &      ghost_reduce_ptr(const int block_idx) const;
+        const SharedBuffer<count_t> &      ghost_reduce_idx(const int block_idx) const;
         const SharedBuffer<idx_t> &        ghost_reduce_dest(const int block_idx) const;
         ptrdiff_t                  n_ghost_entries(const int block_idx) const;
         ptrdiff_t                  n_ghost_reduce_rows(const int block_idx) const;
