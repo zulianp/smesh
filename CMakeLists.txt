@@ -388,20 +388,32 @@ if(SMESH_ENABLE_TESTING)
             endforeach()
         elseif(_test_target STREQUAL "device_communicator_failure_probe")
             # Death tests: the device communicator's set-up failing on rank 1 (its allocation, NCCL's
-            # set-up, the first reduction) must end the job with its message, never hang.
+            # set-up, the first reduction) by SMESH_DEVICE_COMMUNICATOR_FAIL must end the job with
+            # that forced failure's message, never hang. Skipped (77) on a node with fewer devices
+            # than ranks. The launch runs under timeout, which ends the launcher and so its ranks
+            # (execute_process's own timeout would end only its child).
             if(SMESH_ENABLE_MPI AND SMESH_ENABLE_NCCL)
+                find_program(SMESH_TIMEOUT_EXECUTABLE timeout)
+                set(_timeout_prefix)
+                if(SMESH_TIMEOUT_EXECUTABLE)
+                    set(_timeout_prefix ${SMESH_TIMEOUT_EXECUTABLE} --kill-after=10 50)
+                endif()
                 foreach(_np 2 4)
                     foreach(_stage alloc init connect)
                         set(_command ${CMAKE_COMMAND} -E env SMESH_DEVICE_COMMUNICATOR_FAIL=1:${_stage}
+                                     ${_timeout_prefix}
                                      ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${_np} ${MPIEXEC_PREFLAGS}
                                      $<TARGET_FILE:${_test_target}> ${MPIEXEC_POSTFLAGS})
                         list(JOIN _command "|" _command)
                         add_test(NAME "${_test_target}_${_stage}_np${_np}"
                             COMMAND ${CMAKE_COMMAND} "-DSMESH_COMMAND=${_command}"
-                                    "-DSMESH_EXPECT=DeviceCommunicator set-up" -DSMESH_TIMEOUT=60
+                                    "-DSMESH_EXPECT=forced \\(SMESH_DEVICE_COMMUNICATOR_FAIL\\)"
+                                    "-DSMESH_SKIP=device_communicator_failure_probe: skipped"
+                                    -DSMESH_TIMEOUT=70
                                     -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/smesh_expect_abort.cmake)
                         set_tests_properties("${_test_target}_${_stage}_np${_np}" PROPERTIES
-                            LABELS "mpi" PROCESSORS ${_np} TIMEOUT 120)
+                            LABELS "mpi" PROCESSORS ${_np} TIMEOUT 120 SKIP_RETURN_CODE 77
+                            SKIP_REGULAR_EXPRESSION "device_communicator_failure_probe: skipped")
                     endforeach()
                 endforeach()
             endif()

@@ -70,11 +70,15 @@ ncclComm_t ready(DeviceCommunicator::Impl &impl) {
 }
 
 // A failure on the set-up thread ends the job there: a rank that never uses the communicator
-// never joins the thread, and its node peers would wait in NCCL's set-up for it forever.
+// never joins the thread, and its node peers would wait in NCCL's set-up for it forever. The one
+// deliberate exception to MPI_THREAD_FUNNELED: MPI_Abort from this thread, and no other MPI call
+// (abort_job would ask MPI_Comm_size first). Waiting to report it on the main thread is no
+// option, since that thread may never look.
 [[noreturn]] void set_up_failed(const char *what, const char *why) {
   fprintf(stderr, "DeviceCommunicator set-up: %s: %s\n", what, why);
   fflush(stderr);
-  abort_job();
+  MPI_Abort(MPI_COMM_WORLD, SMESH_FAILURE);
+  abort(); // MPI_Abort does not return; this tells the compiler so.
 }
 
 // Test hook, for device_communicator_failure_probe: SMESH_DEVICE_COMMUNICATOR_FAIL="<rank>:<stage>"
@@ -279,16 +283,18 @@ void Communicator::enable_device() const {
   // NCCL connects the ranks at the first reduction (up to 0.5 s on Alps), made on the set-up
   // thread by every rank of the node, which all enter here: made at a rank's first use instead,
   // it would wait for ranks that never use the communicator (a gather with no peers on the node).
-  // Its stream and buffer are made here, where a failure ends the job by SMESH_ERROR; the thread
-  // makes only NCCL's calls. A stream of its own does not synchronise with the caller's work.
+  // Its stream and buffer are queued here, where a failure ends the job by SMESH_ERROR; the
+  // thread queues NCCL's reduction and the buffer's release on that stream and waits for it alone.
+  // Stream-ordered (cudaMallocAsync, cudaFreeAsync), nothing here or there synchronises with the
+  // caller's work on its own streams (cudaFree would wait for the whole device). CUDA only: a HIP
+  // build has no NCCL (cmake/SMESHDependencies.cmake), so this file is not built there.
   if (fail == 1) {
-    SMESH_ERROR("DeviceCommunicator set-up: forced failure of the allocation "
-                "(SMESH_DEVICE_COMMUNICATOR_FAIL)\n");
+    SMESH_ERROR("DeviceCommunicator set-up: allocation: forced (SMESH_DEVICE_COMMUNICATOR_FAIL)\n");
   }
   cudaStream_t stream = nullptr;
   double *warm = nullptr;
   SMESH_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  SMESH_CUDA_CHECK(cudaMalloc(&warm, sizeof(double)));
+  SMESH_CUDA_CHECK(cudaMallocAsync(&warm, sizeof(double), stream));
   SMESH_CUDA_CHECK(cudaMemsetAsync(warm, 0, sizeof(double), stream));
   DeviceCommunicator::Impl *const p = &impl;
   // The thread inherits this one's CPUs, under OpenMP's binding a single core, which the two
@@ -306,8 +312,8 @@ void Communicator::enable_device() const {
     if (fail == 3) set_up_failed("ncclAllReduce", "forced (SMESH_DEVICE_COMMUNICATOR_FAIL)");
     r = ncclAllReduce(warm, warm, 1, ncclFloat64, ncclSum, p->comm, stream);
     if (r != ncclSuccess) set_up_failed("ncclAllReduce", ncclGetErrorString(r));
-    cudaError_t c = cudaStreamSynchronize(stream);
-    if (c == cudaSuccess) c = cudaFree(warm);
+    cudaError_t c = cudaFreeAsync(warm, stream);
+    if (c == cudaSuccess) c = cudaStreamSynchronize(stream);
     if (c == cudaSuccess) c = cudaStreamDestroy(stream);
     if (c != cudaSuccess) set_up_failed("the first reduction", cudaGetErrorString(c));
     p->init_seconds = time_seconds() - start;
