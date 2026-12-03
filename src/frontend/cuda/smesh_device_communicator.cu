@@ -74,11 +74,17 @@ ncclComm_t ready(DeviceCommunicator::Impl &impl) {
 // deliberate exception to MPI_THREAD_FUNNELED: MPI_Abort from this thread, and no other MPI call
 // (abort_job would ask MPI_Comm_size first). Waiting to report it on the main thread is no
 // option, since that thread may never look.
+// MPI_Initialized and MPI_Finalized may be called from any thread; with MPI not running (a
+// context that does not own MPI, finalized first) there is no job to end but this process.
+// Context initialises MPI at least FUNNELED in a build with NCCL.
 [[noreturn]] void set_up_failed(const char *what, const char *why) {
   fprintf(stderr, "DeviceCommunicator set-up: %s: %s\n", what, why);
   fflush(stderr);
-  MPI_Abort(MPI_COMM_WORLD, SMESH_FAILURE);
-  abort(); // MPI_Abort does not return; this tells the compiler so.
+  int initialized = 0, finalized = 0;
+  MPI_Initialized(&initialized);
+  MPI_Finalized(&finalized);
+  if (initialized && !finalized) MPI_Abort(MPI_COMM_WORLD, SMESH_FAILURE);
+  abort(); // MPI_Abort does not return; and the process ends if MPI is not running.
 }
 
 // Test hook, for device_communicator_failure_probe: SMESH_DEVICE_COMMUNICATOR_FAIL="<rank>:<stage>"
@@ -286,15 +292,23 @@ void Communicator::enable_device() const {
   // Its stream and buffer are queued here, where a failure ends the job by SMESH_ERROR; the
   // thread queues NCCL's reduction and the buffer's release on that stream and waits for it alone.
   // Stream-ordered (cudaMallocAsync, cudaFreeAsync), nothing here or there synchronises with the
-  // caller's work on its own streams (cudaFree would wait for the whole device). CUDA only: a HIP
-  // build has no NCCL (cmake/SMESHDependencies.cmake), so this file is not built there.
+  // caller's work on its own streams (cudaFree would wait for the whole device). A device without
+  // stream-ordered memory pools takes cudaMalloc and cudaFree, the latter after the stream's
+  // synchronisation. CUDA only: a HIP build has no NCCL (cmake/SMESHDependencies.cmake), so this
+  // file is not built there.
   if (fail == 1) {
     SMESH_ERROR("DeviceCommunicator set-up: allocation: forced (SMESH_DEVICE_COMMUNICATOR_FAIL)\n");
   }
   cudaStream_t stream = nullptr;
   double *warm = nullptr;
   SMESH_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  SMESH_CUDA_CHECK(cudaMallocAsync(&warm, sizeof(double), stream));
+  int pools = 0;
+  SMESH_CUDA_CHECK(cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, device));
+  if (pools) {
+    SMESH_CUDA_CHECK(cudaMallocAsync(&warm, sizeof(double), stream));
+  } else {
+    SMESH_CUDA_CHECK(cudaMalloc(&warm, sizeof(double)));
+  }
   SMESH_CUDA_CHECK(cudaMemsetAsync(warm, 0, sizeof(double), stream));
   DeviceCommunicator::Impl *const p = &impl;
   // The thread inherits this one's CPUs, under OpenMP's binding a single core, which the two
@@ -302,7 +316,7 @@ void Communicator::enable_device() const {
   // GPUs). It runs next to the GPU instead.
   cpu_set_t cpus;
   const bool near = cpus_near(device, &cpus);
-  impl.init = std::thread([p, id, device, near, cpus, stream, warm, fail]() {
+  impl.init = std::thread([p, id, device, near, cpus, stream, warm, pools, fail]() {
     const double start = time_seconds();
     if (near) pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
     if (cudaSetDevice(device) != cudaSuccess) set_up_failed("cudaSetDevice", "failed");
@@ -312,8 +326,9 @@ void Communicator::enable_device() const {
     if (fail == 3) set_up_failed("ncclAllReduce", "forced (SMESH_DEVICE_COMMUNICATOR_FAIL)");
     r = ncclAllReduce(warm, warm, 1, ncclFloat64, ncclSum, p->comm, stream);
     if (r != ncclSuccess) set_up_failed("ncclAllReduce", ncclGetErrorString(r));
-    cudaError_t c = cudaFreeAsync(warm, stream);
+    cudaError_t c = pools ? cudaFreeAsync(warm, stream) : cudaSuccess;
     if (c == cudaSuccess) c = cudaStreamSynchronize(stream);
+    if (c == cudaSuccess && !pools) c = cudaFree(warm);
     if (c == cudaSuccess) c = cudaStreamDestroy(stream);
     if (c != cudaSuccess) set_up_failed("the first reduction", cudaGetErrorString(c));
     p->init_seconds = time_seconds() - start;
