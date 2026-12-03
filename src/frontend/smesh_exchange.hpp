@@ -50,10 +50,13 @@ public:
   /// On the device the pack, NCCL's messages and the unpack at gather_wait are queued on `stream`
   /// (a cudaStream_t; null: the legacy default stream), and only that stream is waited for before
   /// MPI reads the packed buffer.
-  /// `inout` must stay valid until gather_wait returns: a ghosts-only gather receives into its
-  /// ghosts in place. Each gather_begin that succeeds must be finished by gather_wait: destroying
-  /// the exchange, or finalizing MPI, with a gather pending reports it and aborts. A gather_begin
-  /// that fails has posted nothing; one that cannot post a message aborts.
+  /// Collective over the exchange's ranks: each calls it, with the same T and block size. It
+  /// posts the whole of this rank's side of the gather, or ends the job; it never returns having
+  /// skipped it.
+  /// The exchange destroyed, or MPI finalized, with a gather pending completes its messages (it
+  /// waits for them, and every one has its match) without unpacking them: a ghosts-only gather's
+  /// values have then arrived in its ghosts, in place, an aura's are dropped. `inout` and `stream`
+  /// must stay valid until gather_wait returns or that completion ends.
   template <typename T>
   int gather_begin(T *const inout, const ptrdiff_t block_size = 1, void *const stream = nullptr);
   /// Wait for a pending gather_begin and unpack into ghost/aura slots, on gather_begin's stream.
