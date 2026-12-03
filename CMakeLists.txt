@@ -371,8 +371,9 @@ if(SMESH_ENABLE_TESTING)
                     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${_np} ${MPIEXEC_PREFLAGS}
                             $<TARGET_FILE:${_test_target}> ${MPIEXEC_POSTFLAGS})
                 set_tests_properties("${_test_target}_np${_np}" PROPERTIES LABELS "mpi" PROCESSORS ${_np})
-                if(_test_target STREQUAL "exchange_give_up_mpi_test")
-                    # A gather given up must not wait on peers: a hang is a failure.
+                if(_test_target STREQUAL "exchange_pending_gather_mpi_test")
+                    # A pending gather is completed at teardown, its peers' messages matching: a
+                    # hang is a failure.
                     set_tests_properties("${_test_target}_np${_np}" PROPERTIES TIMEOUT 120)
                 endif()
                 if(_test_target STREQUAL "mpi_handles_freed_mpi_test")
