@@ -12,6 +12,7 @@
 #include "smesh_semistructured.hpp"
 
 #ifdef SMESH_ENABLE_CUDA
+#include "smesh_cuda_base.cuh"
 #include "smesh_device_buffer.hpp"
 #endif
 
