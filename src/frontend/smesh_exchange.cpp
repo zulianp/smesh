@@ -6,10 +6,11 @@
 #include "smesh_types.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -122,36 +123,25 @@ static bool mpi_takes_device_memory() {
 
 #if defined(SMESH_ENABLE_MPI)
 namespace {
-// The gather communicators of the exchanges alive: one still held when MPI is finalized (an
-// exchange that outlives the context) is freed inside MPI_Finalize (at_mpi_finalize), after which
-// its exchange holds MPI_COMM_NULL.
-std::mutex &gather_comms_mutex() {
-  static std::mutex m;
-  return m;
-}
+// The exchanges alive (their Impl), listed so that one still alive when MPI is finalized (an
+// exchange that outlives the context) gives up its gather inside MPI_Finalize (at_mpi_finalize):
+// a pending gather's messages are completed, then its communicator freed, after which the
+// exchange holds MPI_COMM_NULL. The list and its lock are trivially destructible, so an exchange
+// destroyed by a static's destructor still finds them.
+std::atomic_flag gathers_lock = ATOMIC_FLAG_INIT;
+Exchange::Impl *gathers_head = nullptr;
 
-std::vector<MPI_Comm *> &gather_comms() {
-  static std::vector<MPI_Comm *> comms;
-  return comms;
-}
+struct GathersLock {
+  GathersLock() {
+    while (gathers_lock.test_and_set(std::memory_order_acquire)) {
+    }
+  }
+  ~GathersLock() { gathers_lock.clear(std::memory_order_release); }
+};
 
-void release_gather_comms() {
-  std::lock_guard<std::mutex> lock(gather_comms_mutex());
-  for (MPI_Comm *const comm : gather_comms()) MPI_Comm_free(comm);
-  gather_comms().clear();
-}
-
-void hold_gather_comm(MPI_Comm *const comm) {
-  at_mpi_finalize(&release_gather_comms);
-  std::lock_guard<std::mutex> lock(gather_comms_mutex());
-  gather_comms().push_back(comm);
-}
-
-void drop_gather_comm(MPI_Comm *const comm) {
-  std::lock_guard<std::mutex> lock(gather_comms_mutex());
-  auto &comms = gather_comms();
-  comms.erase(std::remove(comms.begin(), comms.end(), comm), comms.end());
-}
+void release_gathers();
+void hold_gather(Exchange::Impl *impl);
+void drop_gather(Exchange::Impl *impl);
 } // namespace
 #endif
 
@@ -200,21 +190,82 @@ public:
 
   Impl(const std::shared_ptr<Communicator> &comm) : comm(comm) {}
 
+#if defined(SMESH_ENABLE_MPI)
+  // In the list of exchanges alive (hold_gather) while it holds gather_comm.
+  Impl *gathers_prev{nullptr};
+  Impl *gathers_next{nullptr};
+  bool gathers_listed{false};
+#endif
+
   ~Impl() {
 #if defined(SMESH_ENABLE_MPI)
-    if (gather_pending && gather_finish) {
-      (void)gather_finish();
-    }
+    drop_gather(this);
+    // Once MPI is finalized nothing is left to do or free (release_gathers did) and no MPI call may
+    // be made.
     int finalized = 0;
     MPI_Finalized(&finalized);
-    // Null if MPI_Finalize freed it already (release_gather_comms).
-    if (gather_comm != MPI_COMM_NULL) drop_gather_comm(&gather_comm);
-    if (gather_comm != MPI_COMM_NULL && !finalized) {
+    if (finalized) return;
+    // A pending gather's messages are completed, not unpacked: gather_finish would reach this
+    // through its Exchange, whose impl_ is already null here.
+    if (!gather_requests.empty()) {
+      MPI_Waitall((int)gather_requests.size(), gather_requests.data(), MPI_STATUSES_IGNORE);
+    }
+    if (gather_comm != MPI_COMM_NULL) {
       MPI_Comm_free(&gather_comm);
     }
 #endif
   }
 };
+
+#if defined(SMESH_ENABLE_MPI)
+namespace {
+// In MPI_Finalize: completes each listed exchange's pending gather (its peers posted theirs, so the
+// messages complete) without unpacking it, its buffers possibly gone, and frees its communicator.
+void release_gathers() {
+  GathersLock lock;
+  for (Exchange::Impl *impl = gathers_head; impl;) {
+    Exchange::Impl *const next = impl->gathers_next;
+    if (!impl->gather_requests.empty()) {
+      MPI_Waitall((int)impl->gather_requests.size(), impl->gather_requests.data(),
+                  MPI_STATUSES_IGNORE);
+      impl->gather_requests.clear();
+    }
+    if (impl->gather_pending) {
+      // Fails, without SMESH_ERROR: MPI_Abort may not be called once MPI is finalized.
+      impl->gather_finish = []() -> int {
+        fprintf(stderr, "Exchange::gather_wait: MPI was finalized while the gather was pending; its "
+                        "messages were completed then, but not unpacked\n");
+        return SMESH_FAILURE;
+      };
+    }
+    if (impl->gather_comm != MPI_COMM_NULL) MPI_Comm_free(&impl->gather_comm);
+    impl->gathers_prev = impl->gathers_next = nullptr;
+    impl->gathers_listed = false;
+    impl = next;
+  }
+  gathers_head = nullptr;
+}
+
+void hold_gather(Exchange::Impl *const impl) {
+  at_mpi_finalize(&release_gathers);
+  GathersLock lock;
+  impl->gathers_next = gathers_head;
+  if (gathers_head) gathers_head->gathers_prev = impl;
+  gathers_head = impl;
+  impl->gathers_listed = true;
+}
+
+void drop_gather(Exchange::Impl *const impl) {
+  GathersLock lock;
+  if (!impl->gathers_listed) return;
+  if (impl->gathers_prev) impl->gathers_prev->gathers_next = impl->gathers_next;
+  else gathers_head = impl->gathers_next;
+  if (impl->gathers_next) impl->gathers_next->gathers_prev = impl->gathers_prev;
+  impl->gathers_prev = impl->gathers_next = nullptr;
+  impl->gathers_listed = false;
+}
+} // namespace
+#endif
 
 Exchange::Exchange(const std::shared_ptr<Communicator> &comm)
     : impl_(std::make_unique<Impl>(comm)) {}
@@ -354,7 +405,7 @@ std::shared_ptr<Exchange> Exchange::create(
   ret->impl_->gather_requests.reserve(ret->impl_->gather_sends.size() +
                                       ret->impl_->gather_recvs.size());
   SMESH_MPI_CATCH(MPI_Comm_dup(comm->get(), &ret->impl_->gather_comm));
-  hold_gather_comm(&ret->impl_->gather_comm);
+  hold_gather(ret->impl_.get());
 
   return ret;
 }

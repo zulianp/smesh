@@ -40,18 +40,24 @@ static std::vector<void (*)()> &teardown_releases() {
   return releases;
 }
 
-// The contexts that initialized smesh and have not begun to tear down: caches may allocate while
-// one is (require_context_teardown).
-static int owning_contexts = 0;
+// The contexts alive (made by either initialize, the wrapper of a communicator too) that have not
+// begun to tear down: caches may allocate while one is (require_context_teardown), and the last to
+// be destroyed releases them.
+static int live_contexts = 0;
 
 void require_context_teardown(const char *cache) {
   std::lock_guard<std::mutex> lock(teardown_mutex());
-  if (owning_contexts <= 0) {
+  if (live_contexts <= 0) {
     SMESH_ERROR("%s: device memory allocated with no smesh context to release it (none was "
                 "created by smesh::initialize, or it is being or has been destroyed): chipStar "
                 "cannot free it after main returns. Use it within the context's lifetime.\n",
                 cache);
   }
+}
+
+static void context_made() {
+  std::lock_guard<std::mutex> lock(teardown_mutex());
+  live_contexts++;
 }
 
 void at_context_teardown(void (*release)()) {
@@ -188,10 +194,7 @@ Context::Context(int argc, char *argv[]) : impl_(std::make_unique<Impl>()) {
   impl_->owns_mpi_context = true;
   impl_->communicator = Communicator::world();
 #if defined(__HIP_PLATFORM_SPIRV__)
-  {
-    std::lock_guard<std::mutex> lock(teardown_mutex());
-    owning_contexts++;
-  }
+  context_made();
 #endif
 
   Tracer::instance().set_rank(impl_->communicator->rank());
@@ -199,16 +202,16 @@ Context::Context(int argc, char *argv[]) : impl_(std::make_unique<Impl>()) {
 
 Context::~Context() {
 #if defined(__HIP_PLATFORM_SPIRV__)
-  // Only the context that initialized smesh: one wrapping a communicator leaves the caches to the
-  // code that still runs (smesh_context.hpp).
-  if (impl_->owns_mpi_context) {
+  // The last context alive, of either kind, releases the caches: a wrapper of a communicator is
+  // how an embedding program (Python, a PETSc host) holds smesh, and its destructor is the one
+  // teardown such a program has. A context destroyed while another lives leaves them to that one.
+  bool last = false;
+  {
+    std::lock_guard<std::mutex> lock(teardown_mutex());
     // From here, while this was the last, a cache may not allocate: nothing would release it.
-    {
-      std::lock_guard<std::mutex> lock(teardown_mutex());
-      owning_contexts--;
-    }
-    release_registered_caches();
+    last = --live_contexts == 0;
   }
+  if (last) release_registered_caches();
 #endif
 #ifdef SMESH_ENABLE_MPI
   release_device_communicators();
@@ -234,6 +237,9 @@ Context::Context(int argc, char *argv[], MPI_Comm comm)
   SMESH_UNUSED(argc);
   SMESH_UNUSED(argv);
   impl_->communicator = Communicator::wrap(comm);
+#if defined(__HIP_PLATFORM_SPIRV__)
+  context_made();
+#endif
 
   Tracer::instance().set_rank(impl_->communicator->rank());
 }

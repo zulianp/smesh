@@ -221,7 +221,9 @@ namespace smesh {
             //
             // Held by ThreadScratch, a thread_local that is also freed at exit for the threads
             // still running then (OpenMP's workers), where a plain thread_local is not.
-            auto                       &scratch      = ThreadScratch<SSHex8RestrictScratch<scalar_t>>::get();
+            // In use while scratch_use lives: a release at exit leaves it alone meanwhile.
+            const typename ThreadScratch<SSHex8RestrictScratch<scalar_t>>::Use scratch_use;
+            auto                       &scratch      = *scratch_use;
             std::vector<scalar_t>      &from_scratch = scratch.from;
             std::vector<scalar_t>      &to_scratch   = scratch.to;
             std::vector<scalar_t *>    &from_ptrs    = scratch.from_ptrs;

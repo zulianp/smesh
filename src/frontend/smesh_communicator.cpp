@@ -179,9 +179,8 @@ void release_sum_and_min_last_handles() {
   }
 }
 
-// The operation and the tuple type, made once each and kept for the process.
-// Kept until MPI_Finalize, which frees them (release_sum_and_min_last_handles): the first one made
-// registers that, once.
+// The operation and the tuple type, made once each and kept until MPI_Finalize, which frees them
+// (release_sum_and_min_last_handles): the first one made registers that, once.
 void sum_and_min_last_handles(const enum PrimitiveType type, const int count,
                               MPI_Op *op, MPI_Datatype *tuple) {
   auto &tuples = sum_and_min_last_tuples();
