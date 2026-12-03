@@ -159,21 +159,45 @@ void sum_and_min_last_op(void *in, void *inout, int *len, MPI_Datatype *type) {
   }
 }
 
+std::map<std::pair<int, int>, MPI_Datatype> &sum_and_min_last_tuples() {
+  static std::map<std::pair<int, int>, MPI_Datatype> tuples;
+  return tuples;
+}
+
+MPI_Op *sum_and_min_last_ops() {
+  static MPI_Op ops[2] = {MPI_OP_NULL, MPI_OP_NULL};
+  return ops;
+}
+
+// Frees what sum_and_min_last_handles made, inside MPI_Finalize (at_mpi_finalize).
+void release_sum_and_min_last_handles() {
+  for (auto &entry : sum_and_min_last_tuples()) MPI_Type_free(&entry.second);
+  sum_and_min_last_tuples().clear();
+  MPI_Op *const ops = sum_and_min_last_ops();
+  for (int i = 0; i < 2; i++) {
+    if (ops[i] != MPI_OP_NULL) MPI_Op_free(&ops[i]);
+  }
+}
+
 // The operation and the tuple type, made once each and kept for the process.
+// Kept until MPI_Finalize, which frees them (release_sum_and_min_last_handles): the first one made
+// registers that, once.
 void sum_and_min_last_handles(const enum PrimitiveType type, const int count,
                               MPI_Op *op, MPI_Datatype *tuple) {
-  static std::map<std::pair<int, int>, MPI_Datatype> tuples;
-  static MPI_Op ops[2] = {MPI_OP_NULL, MPI_OP_NULL};
+  auto &tuples = sum_and_min_last_tuples();
+  MPI_Op *const ops = sum_and_min_last_ops();
   const bool is_f64 = type == SMESH_FLOAT64;
   if (!is_f64 && type != SMESH_FLOAT32) {
     SMESH_ERROR("Communicator::sum_and_min_last: f32 or f64\n");
   }
   MPI_Op &o = ops[is_f64 ? 1 : 0];
   if (o == MPI_OP_NULL) {
+    at_mpi_finalize(&release_sum_and_min_last_handles);
     MPI_Op_create(is_f64 ? &sum_and_min_last_op<f64> : &sum_and_min_last_op<f32>, 1, &o);
   }
   auto &t = tuples[{(int)type, count}];
   if (!t) {
+    at_mpi_finalize(&release_sum_and_min_last_handles);
     MPI_Type_contiguous(count, mpi_type_from_primitive_type(type), &t);
     MPI_Type_commit(&t);
   }

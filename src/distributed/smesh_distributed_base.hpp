@@ -72,6 +72,14 @@ extern MPI_Datatype SMESH_MPI_F16;
 int register_mpi_datatypes();
 int unregister_mpi_datatypes();
 
+// Runs `release` inside MPI_Finalize, while MPI still works: MPI_Finalize first deletes the
+// attributes of MPI_COMM_SELF, which runs their delete callbacks. An MPI handle kept across calls
+// (a cache), or one an object may still hold when MPI is finalized, is freed there, whoever
+// finalizes MPI (a context that initialized smesh, or the code around one that wraps a
+// communicator). Releases run newest first, each once; registering one again before then does
+// nothing. MPI must be initialized and not finalized.
+void at_mpi_finalize(void (*release)());
+
 template <> inline MPI_Datatype mpi_type<f16>() {
   // No standard MPI float16 type; use a registered 16-bit payload.
   return SMESH_MPI_F16;

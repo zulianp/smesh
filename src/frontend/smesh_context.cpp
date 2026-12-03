@@ -40,6 +40,20 @@ static std::vector<void (*)()> &teardown_releases() {
   return releases;
 }
 
+// The contexts that initialized smesh and have not begun to tear down: caches may allocate while
+// one is (require_context_teardown).
+static int owning_contexts = 0;
+
+void require_context_teardown(const char *cache) {
+  std::lock_guard<std::mutex> lock(teardown_mutex());
+  if (owning_contexts <= 0) {
+    SMESH_ERROR("%s: device memory allocated with no smesh context to release it (none was "
+                "created by smesh::initialize, or it is being or has been destroyed): chipStar "
+                "cannot free it after main returns. Use it within the context's lifetime.\n",
+                cache);
+  }
+}
+
 void at_context_teardown(void (*release)()) {
   std::lock_guard<std::mutex> lock(teardown_mutex());
   auto &releases = teardown_releases();
@@ -173,6 +187,12 @@ Context::Context(int argc, char *argv[]) : impl_(std::make_unique<Impl>()) {
   SMESH_UNUSED(argv);
   impl_->owns_mpi_context = true;
   impl_->communicator = Communicator::world();
+#if defined(__HIP_PLATFORM_SPIRV__)
+  {
+    std::lock_guard<std::mutex> lock(teardown_mutex());
+    owning_contexts++;
+  }
+#endif
 
   Tracer::instance().set_rank(impl_->communicator->rank());
 }
@@ -181,7 +201,14 @@ Context::~Context() {
 #if defined(__HIP_PLATFORM_SPIRV__)
   // Only the context that initialized smesh: one wrapping a communicator leaves the caches to the
   // code that still runs (smesh_context.hpp).
-  if (impl_->owns_mpi_context) release_registered_caches();
+  if (impl_->owns_mpi_context) {
+    // From here, while this was the last, a cache may not allocate: nothing would release it.
+    {
+      std::lock_guard<std::mutex> lock(teardown_mutex());
+      owning_contexts--;
+    }
+    release_registered_caches();
+  }
 #endif
 #ifdef SMESH_ENABLE_MPI
   release_device_communicators();

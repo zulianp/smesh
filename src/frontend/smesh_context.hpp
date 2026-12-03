@@ -40,6 +40,13 @@ std::shared_ptr<Context> initialize_serial(int argc, char *argv[]);
 // before main returns: one held by a static, or otherwise destroyed at exit, would run the releases,
 // and free, there.
 void at_context_teardown(void (*release)());
+
+// Fails (SMESH_ERROR) unless a context that initialized smesh is alive and none is tearing down
+// the caches: called by a cache before it allocates device memory, so that what it allocates is
+// released by that context's destructor and never goes with the process. Without such a context
+// (none created, or the last one destroyed or running its releases) nothing could free the
+// memory, since chipStar cannot after main returns. `cache` names the cache in the message.
+void require_context_teardown(const char *cache);
 #endif
 
 #ifdef SMESH_ENABLE_MPI

@@ -4,6 +4,7 @@
 #include "smesh_sshex8.hpp"
 #include "smesh_alloc.hpp"
 #include "smesh_sshex8_restriction.hpp"
+#include "smesh_thread_scratch.hpp"
 
 #include <string.h>
 #include <vector>
@@ -174,6 +175,15 @@ namespace smesh {
         return SMESH_SUCCESS;
     }
 
+    // The per-thread buffers of sshex8_restrict_team.
+    template <typename scalar_t>
+    struct SSHex8RestrictScratch {
+        std::vector<scalar_t>   from;
+        std::vector<scalar_t>   to;
+        std::vector<scalar_t *> from_ptrs;
+        std::vector<scalar_t *> to_ptrs;
+    };
+
     template <typename idx_t, typename real_t>
     int sshex8_restrict_team(const ptrdiff_t                                         nelements,
                         const int                                               from_level,
@@ -208,10 +218,14 @@ namespace smesh {
             // thread_local keeps the storage per thread for the process lifetime; resize() is
             // a no-op once the buffers are large enough, so the steady state allocates
             // nothing. Declared inside the parallel region, so each thread gets its own.
-            static thread_local std::vector<scalar_t>  from_scratch;
-            static thread_local std::vector<scalar_t>  to_scratch;
-            static thread_local std::vector<scalar_t *> from_ptrs;
-            static thread_local std::vector<scalar_t *> to_ptrs;
+            //
+            // Held by ThreadScratch, a thread_local that is also freed at exit for the threads
+            // still running then (OpenMP's workers), where a plain thread_local is not.
+            auto                       &scratch      = ThreadScratch<SSHex8RestrictScratch<scalar_t>>::get();
+            std::vector<scalar_t>      &from_scratch = scratch.from;
+            std::vector<scalar_t>      &to_scratch   = scratch.to;
+            std::vector<scalar_t *>    &from_ptrs    = scratch.from_ptrs;
+            std::vector<scalar_t *>    &to_ptrs      = scratch.to_ptrs;
 
             from_scratch.resize((size_t)vec_size * (size_t)from_nxe);
             to_scratch.resize((size_t)vec_size * (size_t)to_nxe);
