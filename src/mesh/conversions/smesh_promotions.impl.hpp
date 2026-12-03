@@ -271,6 +271,9 @@ void quad4_to_hex8_extrude(
     }
   }
 
+  for (int d = 0; d < 3; d++) {
+    SMESH_FREE(pseudo_normals[d]);
+  }
   SMESH_FREE(pseudo_normals);
 }
 
@@ -339,6 +342,9 @@ int tri3_to_wedge6_extrude(
             points[dd][i] + (l * dh * pseudo_normals[dd][i]);
       }
     }
+  }
+  for (int d = 0; d < 3; d++) {
+    SMESH_FREE(pseudo_normals[d]);
   }
   SMESH_FREE(pseudo_normals);
   return SMESH_SUCCESS;

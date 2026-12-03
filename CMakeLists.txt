@@ -359,6 +359,11 @@ if(SMESH_ENABLE_TESTING)
 
         add_executable("${_test_target}" "${_test_source}")
         target_link_libraries("${_test_target}" PRIVATE smesh ${SMESH_DEP_LIBRARIES} ${SMESH_SUBMODULES} ${SMESH_TEST_SUBMODULES})
+        if(_test_target MATCHES "^thread_scratch")
+            # They start std::threads.
+            find_package(Threads REQUIRED)
+            target_link_libraries("${_test_target}" PRIVATE Threads::Threads)
+        endif()
         if(SMESH_ENABLE_MPI AND _test_target MATCHES "_mpi_test$")
             # Run once per rank count (SMESH_MPI_TEST_NPROCS), e.g. smz_roundtrip_mpi_test_np3.
             foreach(_np IN LISTS SMESH_MPI_TEST_NPROCS)
@@ -366,6 +371,10 @@ if(SMESH_ENABLE_TESTING)
                     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${_np} ${MPIEXEC_PREFLAGS}
                             $<TARGET_FILE:${_test_target}> ${MPIEXEC_POSTFLAGS})
                 set_tests_properties("${_test_target}_np${_np}" PROPERTIES LABELS "mpi" PROCESSORS ${_np})
+                if(_test_target STREQUAL "mpi_handles_freed_mpi_test")
+                    # 77: the interposition saw none of smesh's MPI calls, so it can prove nothing.
+                    set_tests_properties("${_test_target}_np${_np}" PROPERTIES SKIP_RETURN_CODE 77)
+                endif()
             endforeach()
         else()
             add_test(NAME "${_test_target}" COMMAND "${_test_target}")
