@@ -11,6 +11,12 @@ namespace internal_ {
 
 static size_t allocated_bytes = 0;
 
+void alloc_failed(size_t nbytes, const char *file, int line) {
+  SMESH_ERROR("Failed to allocate %zu bytes (%zu total allocated) at %s:%d\n", nbytes,
+              allocated_bytes, file, line);
+  abort_job(); // SMESH_ERROR does not return; this tells the compiler so.
+}
+
 static const char *path_basename(const char *path) {
   const char *slash = std::strrchr(path, '/');
 #if defined(_WIN32)
@@ -60,7 +66,7 @@ static void print_memory_usage(const char *file, int line) {
 }
 
 void *track_malloc(size_t nbytes, const char *file, int line) {
-  void *ptr = std::malloc(nbytes);
+  void *ptr = std::malloc(nbytes ? nbytes : 1);
 
   if (!ptr) {
     SMESH_ERROR("Failed to allocate %zu bytes (%zu total allocated) at %s:%d\n",
@@ -79,7 +85,7 @@ void track_free(void *ptr, const char *file, int line) {
 }
 
 void *track_realloc(void *ptr, size_t nbytes, const char *file, int line) {
-  ptr = std::realloc(ptr, nbytes);
+  ptr = std::realloc(ptr, nbytes ? nbytes : 1);
 
   if (!ptr) {
     SMESH_ERROR(
@@ -93,7 +99,7 @@ void *track_realloc(void *ptr, size_t nbytes, const char *file, int line) {
 }
 
 void *track_calloc(size_t n, size_t size, const char *file, int line) {
-  void *ptr = std::calloc(n, size);
+  void *ptr = (n && size) ? std::calloc(n, size) : std::calloc(1, 1);
   if (!ptr) {
     SMESH_ERROR("Failed to calloc %zu bytes (%zu total allocated) at %s:%d\n",
                 n * size, allocated_bytes, file, line);

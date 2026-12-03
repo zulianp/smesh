@@ -8,18 +8,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Evaluates `err` (usually the MPI call itself) once.
 #define SMESH_MPI_CATCH(err)                                                   \
-  {                                                                            \
-    if (err != MPI_SUCCESS) {                                                  \
-      char string_buff[4096];                                                  \
-      int resultlen = 4096;                                                    \
-      MPI_Error_string(err, string_buff, &resultlen);                          \
-      fprintf(stderr, "MPI error: %s\n", string_buff);                         \
+  do {                                                                         \
+    const int smesh_mpi_err__ = (err);                                         \
+    if (smesh_mpi_err__ != MPI_SUCCESS) {                                      \
+      char string_buff[MPI_MAX_ERROR_STRING];                                  \
+      int resultlen = MPI_MAX_ERROR_STRING;                                    \
+      MPI_Error_string(smesh_mpi_err__, string_buff, &resultlen);              \
+      fprintf(stderr, "MPI error: %s (%s:%d)\n", string_buff, __FILE__,        \
+              __LINE__);                                                       \
       fflush(stderr);                                                          \
-      assert(0);                                                               \
-      MPI_Abort(MPI_COMM_WORLD, -1);                                           \
+      SMESH_ABORT();                                                           \
     }                                                                          \
-  }
+  } while (0)
 
 namespace smesh {
 template <typename T> inline MPI_Datatype mpi_type() {

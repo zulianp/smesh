@@ -25,10 +25,38 @@
 
 #ifdef SMESH_ENABLE_MPI
 #include <mpi.h>
-#define SMESH_ABORT() MPI_Abort(MPI_COMM_WORLD, SMESH_FAILURE)
-#else
-#define SMESH_ABORT() abort()
 #endif
+
+namespace smesh {
+// Ends the job. With MPI running on more than one rank, MPI_Abort comes first: an assert or a
+// signal on one rank alone would leave the others waiting for it in their next collective. A
+// serial run (or one without MPI, or before MPI_Init or after MPI_Finalize) stops at the assert in
+// a debug build, for the debugger, and aborts.
+[[noreturn]] inline void abort_job() {
+#ifdef SMESH_ENABLE_MPI
+  int initialized = 0, finalized = 0;
+  MPI_Initialized(&initialized);
+  MPI_Finalized(&finalized);
+  const bool mpi_running = initialized && !finalized;
+  if (mpi_running) {
+    int size = 1;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size > 1) {
+      MPI_Abort(MPI_COMM_WORLD, SMESH_FAILURE);
+    }
+  }
+#endif
+  assert(0);
+#ifdef SMESH_ENABLE_MPI
+  if (mpi_running) {
+    MPI_Abort(MPI_COMM_WORLD, SMESH_FAILURE);
+  }
+#endif
+  abort();
+}
+} // namespace smesh
+
+#define SMESH_ABORT() smesh::abort_job()
 
 #ifndef __PRETTY_FUNCTION__
 #if defined(__func__)
@@ -54,7 +82,6 @@
     } else {                                                                   \
       fprintf(stderr, "[Error] %s is required (%s:%d)", #name, __FILE__,       \
               __LINE__);                                                       \
-      assert(0);                                                               \
       SMESH_ABORT();                                                           \
     }                                                                          \
   } while (0)
@@ -64,7 +91,6 @@
     fprintf(stderr, __VA_ARGS__);                                              \
     fprintf(stderr, "Aborting at %s:%d\n", __FILE__, __LINE__);                \
     fflush(stderr);                                                            \
-    assert(0);                                                                 \
     SMESH_ABORT();                                                             \
   } while (0)
 

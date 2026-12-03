@@ -1,6 +1,7 @@
 #include "smesh_smz_mpi.hpp"
 
 #include "smesh_alloc.hpp"
+#include "smesh_base.hpp"
 #include "smesh_alltoallv.impl.hpp"
 #include "smesh_chunked_codec.impl.hpp"
 #include "smesh_smz_format.hpp"
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 #include <limits>
 
 namespace smesh {
@@ -124,10 +126,37 @@ int redistribute_to_ranges(MPI_Comm comm, ptrdiff_t n_local, MapFn mapping, cons
     return err;
 }
 
+// An exception thrown on one rank only (std::bad_alloc from a vector here) must not unwind through
+// a collective: the other ranks are not leaving with it. The entry points catch it and end the
+// job (collective_or_abort); a file still open while unwinding ends it here, before its
+// collective close.
+[[noreturn]] void abort_on_exception(const char *what, const Path &path, const char *why) {
+    fprintf(stderr, "smz: %s %s: %s\n", what, path.c_str(), why);
+    fflush(stderr);
+    SMESH_ABORT();
+}
+
+template <class Fn>
+int collective_or_abort(const char *what, const Path &path, Fn &&fn) {
+    try {
+        return fn();
+    } catch (const std::exception &e) {
+        abort_on_exception(what, path, e.what());
+    } catch (...) {
+        abort_on_exception(what, path, "unknown exception");
+    }
+}
+
 struct CollectiveFile {
     MPI_File f{MPI_FILE_NULL};
     ~CollectiveFile() {
-        if (f != MPI_FILE_NULL) MPI_File_close(&f);
+        if (f == MPI_FILE_NULL) return;
+        if (std::uncaught_exceptions() > 0) {
+            fprintf(stderr, "smz: exception while a file was open on this rank only\n");
+            fflush(stderr);
+            SMESH_ABORT();
+        }
+        MPI_File_close(&f);
     }
 };
 
@@ -244,7 +273,7 @@ void uniform_split(i64 n, int size, int rank, i64 *begin, i64 *count) {
 }
 
 template <class T>
-int smz_write_slice(MPI_Comm comm, const Path &path, const T *x, ptrdiff_t n_local, ptrdiff_t n_global,
+int smz_write_slice_body(MPI_Comm comm, const Path &path, const T *x, ptrdiff_t n_local, ptrdiff_t n_global,
                     const CompressionOptions &opts_in, const double *bound, SmzReport *report) {
     int rank, size;
     MPI_Comm_rank(comm, &rank);
@@ -365,7 +394,7 @@ int smz_write_slice(MPI_Comm comm, const Path &path, const T *x, ptrdiff_t n_loc
 }
 
 template <class T, class G>
-int smz_write_mapped(MPI_Comm comm, const Path &path, ptrdiff_t n_local, ptrdiff_t n_global, const G *mapping,
+int smz_write_mapped_body(MPI_Comm comm, const Path &path, ptrdiff_t n_local, ptrdiff_t n_global, const G *mapping,
                      const T *data, const CompressionOptions &opts_in, ptrdiff_t n_contrib, const G *contrib_map,
                      const double *bound_contrib, SmzReport *report) {
     int rank, size;
@@ -395,7 +424,7 @@ int smz_write_mapped(MPI_Comm comm, const Path &path, ptrdiff_t n_local, ptrdiff
 }
 
 template <class T>
-int smz_write_contiguous(MPI_Comm comm, const Path &path, const T *x, ptrdiff_t n_local, ptrdiff_t n_global,
+int smz_write_contiguous_body(MPI_Comm comm, const Path &path, const T *x, ptrdiff_t n_local, ptrdiff_t n_global,
                          const CompressionOptions &opts_in, SmzReport *report) {
     int rank, size;
     MPI_Comm_rank(comm, &rank);
@@ -417,7 +446,7 @@ int smz_write_contiguous(MPI_Comm comm, const Path &path, const T *x, ptrdiff_t 
 }
 
 template <class G>
-int smz_write_mapped_mpi_type(MPI_Comm comm, const Path &path, ptrdiff_t n_local, ptrdiff_t n_global,
+int smz_write_mapped_mpi_type_body(MPI_Comm comm, const Path &path, ptrdiff_t n_local, ptrdiff_t n_global,
                               const G *mapping, MPI_Datatype type, const void *data, const CompressionOptions &opts) {
 #define SMESH_SMZ_DISPATCH(T)                                                                                          \
     return smz_write_mapped<T, G>(comm, path, n_local, n_global, mapping, static_cast<const T *>(data), opts)
@@ -440,7 +469,7 @@ int smz_write_mapped_mpi_type(MPI_Comm comm, const Path &path, ptrdiff_t n_local
 }
 
 template <class T>
-int smz_read_range(MPI_Comm comm, const Path &path, ptrdiff_t begin, ptrdiff_t end, T *out) {
+int smz_read_range_body(MPI_Comm comm, const Path &path, ptrdiff_t begin, ptrdiff_t end, T *out) {
     CollectiveFile f;
     SmzInfo        info;
     if (open_collective(comm, path, &f, &info) != SMESH_SUCCESS) return SMESH_FAILURE;
@@ -453,7 +482,7 @@ int smz_read_range(MPI_Comm comm, const Path &path, ptrdiff_t begin, ptrdiff_t e
 }
 
 template <class T>
-int smz_read_uniform(MPI_Comm comm, const Path &path, T **data, ptrdiff_t *n_local, ptrdiff_t *n_global) {
+int smz_read_uniform_body(MPI_Comm comm, const Path &path, T **data, ptrdiff_t *n_local, ptrdiff_t *n_global) {
     int rank, size;
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &size);
@@ -472,6 +501,52 @@ int smz_read_uniform(MPI_Comm comm, const Path &path, T **data, ptrdiff_t *n_loc
     *n_local  = ptrdiff_t(count);
     *n_global = ptrdiff_t(info.plan.n_values);
     return SMESH_SUCCESS;
+}
+
+template <class T>
+int smz_write_slice(MPI_Comm comm, const Path &path, const T *x, ptrdiff_t n_local, ptrdiff_t n_global,
+                    const CompressionOptions &opts_in, const double *bound, SmzReport *report) {
+    return collective_or_abort("writing", path, [&] {
+        return smz_write_slice_body<T>(comm, path, x, n_local, n_global, opts_in, bound, report);
+    });
+}
+
+template <class T, class G>
+int smz_write_mapped(MPI_Comm comm, const Path &path, ptrdiff_t n_local, ptrdiff_t n_global, const G *mapping,
+                     const T *data, const CompressionOptions &opts_in, ptrdiff_t n_contrib, const G *contrib_map,
+                     const double *bound_contrib, SmzReport *report) {
+    return collective_or_abort("writing", path, [&] {
+        return smz_write_mapped_body<T, G>(comm, path, n_local, n_global, mapping, data, opts_in, n_contrib,
+                                           contrib_map, bound_contrib, report);
+    });
+}
+
+template <class T>
+int smz_write_contiguous(MPI_Comm comm, const Path &path, const T *x, ptrdiff_t n_local, ptrdiff_t n_global,
+                         const CompressionOptions &opts_in, SmzReport *report) {
+    return collective_or_abort("writing", path, [&] {
+        return smz_write_contiguous_body<T>(comm, path, x, n_local, n_global, opts_in, report);
+    });
+}
+
+template <class G>
+int smz_write_mapped_mpi_type(MPI_Comm comm, const Path &path, ptrdiff_t n_local, ptrdiff_t n_global,
+                              const G *mapping, MPI_Datatype type, const void *data, const CompressionOptions &opts) {
+    return collective_or_abort("writing", path, [&] {
+        return smz_write_mapped_mpi_type_body<G>(comm, path, n_local, n_global, mapping, type, data, opts);
+    });
+}
+
+template <class T>
+int smz_read_range(MPI_Comm comm, const Path &path, ptrdiff_t begin, ptrdiff_t end, T *out) {
+    return collective_or_abort("reading", path,
+                               [&] { return smz_read_range_body<T>(comm, path, begin, end, out); });
+}
+
+template <class T>
+int smz_read_uniform(MPI_Comm comm, const Path &path, T **data, ptrdiff_t *n_local, ptrdiff_t *n_global) {
+    return collective_or_abort("reading", path,
+                               [&] { return smz_read_uniform_body<T>(comm, path, data, n_local, n_global); });
 }
 
 #define SMESH_SMZ_MPI_INSTANTIATE(T)                                                                                   \
