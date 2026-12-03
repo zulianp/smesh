@@ -737,11 +737,8 @@ namespace smesh {
             auto cdist = coarse_mesh->distributed();
             auto fdist = fine_mesh->distributed();
             if (!cdist || !fdist || !cdist->node_mapping() || !fdist->node_mapping()) {
-                SMESH_FREE(c2f);
-                SMESH_FREE(mask);
-                SMESH_FREE(orig);
-                fprintf(stderr, "map_nodeset_through_refine: distributed mesh is missing node_mapping\n");
-                return nullptr;
+                // Ends the job: a rank returning alone would leave the others in the reduction below.
+                SMESH_ERROR("map_nodeset_through_refine: distributed mesh is missing node_mapping\n");
             }
             const large_idx_t *c_map = cdist->node_mapping()->data();
             const large_idx_t *f_map = fdist->node_mapping()->data();

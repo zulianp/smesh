@@ -155,7 +155,8 @@ int main(int argc, char **argv) {
     local2global = local2global_with_aura;
     local2global_size = n_owned + n_ghosts + n_aura_nodes;
 
-    SMESH_ASSERT(n_ghosts + n_aura_nodes > 0 || comm_size == 1);
+    // No ghosts or aura is a rank of its own (no elements, or a part touching no other rank); the
+    // import below takes zero counts.
     idx_t *ghost_and_aura_to_owned =
         (idx_t *)SMESH_ALLOC((n_ghosts + n_aura_nodes) * sizeof(idx_t));
     collect_ghost_and_aura_import_indices(

@@ -1266,8 +1266,8 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
     const ptrdiff_t n_aura   = n_bkt[3];
     const ptrdiff_t n_local  = off[4];
     if (n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max()) {
-        fprintf(stderr, "to_semistructured: local SS node count exceeds idx_t\n");
-        return nullptr;
+        // Ends the job: a rank returning alone would leave the others in the collectives below.
+        SMESH_ERROR("to_semistructured: local SS node count exceeds idx_t\n");
     }
 
     auto        node_mapping = create_host_buffer<large_idx_t>((size_t)n_local);
@@ -1476,7 +1476,8 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
     node_ownership_ranges(comm->get(), n_owned, node_offsets->data());
     SMESH_ASSERT(node_offsets->data()[size] == n_ss_global);
 
-    if (n_ghosts + n_aura > 0) {
+    // Every rank, with ghosts or aura or not: the renumbering is collective.
+    {
         const ptrdiff_t n_id = rank_split(n_ss_global, size, rank);
         idx_t *global2owned = (idx_t *)SMESH_CALLOC((size_t)n_id, sizeof(idx_t));
         if (prepare_node_renumbering(comm->get(),

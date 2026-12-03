@@ -101,10 +101,8 @@ int distributed_reorder_elements(
     geom_t *const SMESH_RESTRICT *const SMESH_RESTRICT points,
     large_idx_t *const SMESH_RESTRICT sorted_ids, Ordering ordering,
     const int spatial_dim) {
-  if (n_local_elements == 0) {
-    return SMESH_SUCCESS;
-  }
   if (!sorted_ids) {
+    SMESH_ERROR("distributed_reorder_elements: no output array\n");
     return SMESH_FAILURE;
   }
 
@@ -120,12 +118,24 @@ int distributed_reorder_elements(
     return SMESH_FAILURE;
   }
 
+  // Fewer elements than ranks (decided alike on every rank, from the global count): some ranks
+  // hold none, which the in-place sort cannot place, and there is nothing worth ordering. The
+  // elements keep their order. Every rank returns here, so none waits in the collectives below.
+  if (n_global_elements < size) {
+    const ptrdiff_t element_start = rank_start(n_global_elements, size, rank);
+    for (ptrdiff_t e = 0; e < n_local_elements; ++e) {
+      sorted_ids[e] = static_cast<large_idx_t>(element_start + e);
+    }
+    return SMESH_SUCCESS;
+  }
+
   std::vector<geom_t> cx((size_t)n_local_elements);
   std::vector<geom_t> cy((size_t)n_local_elements);
   std::vector<geom_t> cz((size_t)n_local_elements);
   if (gather_centroids_from_soa(comm, nnodesxelem, n_local_elements, elements,
                                 n_global_nodes, points, spatial_dim, cx.data(),
                                 cy.data(), cz.data()) != SMESH_SUCCESS) {
+    SMESH_ERROR("distributed_reorder_elements: the element centroids failed\n");
     return SMESH_FAILURE;
   }
 
@@ -157,6 +167,7 @@ int distributed_reorder_elements(
   if (ordering(n_local_elements, cx.data(), cy.data(), cz.data(), global_min[0],
                global_max[0], global_min[1], global_max[1], global_min[2],
                global_max[2], send_keys.data()) != SMESH_SUCCESS) {
+    SMESH_ERROR("distributed_reorder_elements: the ordering failed\n");
     return SMESH_FAILURE;
   }
 
@@ -172,6 +183,7 @@ int distributed_reorder_elements(
                      mpi_type<large_idx_t>(), sorted_keys.data(), sorted_ids,
                      static_cast<int>(n_sorted_elements),
                      comm) != MPI_SUCCESS) {
+    SMESH_ERROR("distributed_reorder_elements: MPI_Sort_bykey failed\n");
     return SMESH_FAILURE;
   }
 
@@ -204,6 +216,7 @@ int distributed_reorder_elements(
     if (gather_mapped_field(comm, n_sorted_elements, n_global_elements,
                             sorted_ids, mpi_type<idx_t>(), elements[d],
                             sorted_elements.data()) != SMESH_SUCCESS) {
+      SMESH_ERROR("distributed_reorder_elements: gathering the elements failed\n");
       return SMESH_FAILURE;
     }
 
@@ -579,24 +592,11 @@ int mesh_from_folder_reordered(
         node_mapping_out, points_out, node_owner_out, node_offsets_out,
         ghosts_out, ordering);
   } else {
-    std::vector<Path> i_files =
-        detect_files(folder / "i0.*", {"raw", "int16", "int32", "int64"});
-    std::vector<Path> x_files =
-        detect_files(folder / "x*.*", {"raw", "float16", "float32", "float64"});
-
-    if (i_files.empty() || x_files.empty()) {
-      SMESH_ERROR("No mesh files found in folder %s\n", folder.c_str());
+    size_t num_e_idx = 0, num_nodes = 0;
+    if (mesh_folder_sizes<idx_t, geom_t>(comm, folder, &num_e_idx, &num_nodes) !=
+        SMESH_SUCCESS) {
       return SMESH_FAILURE;
     }
-
-    const ptrdiff_t num_e_idx_ = array_count_from_file(i_files[0], sizeof(idx_t));
-    const ptrdiff_t num_nodes_ = array_count_from_file(x_files[0], sizeof(geom_t));
-    if (num_e_idx_ < 0 || num_nodes_ < 0) {
-      SMESH_ERROR("Cannot size the mesh arrays in folder %s\n", folder.c_str());
-      return SMESH_FAILURE;
-    }
-    const size_t num_e_idx = static_cast<size_t>(num_e_idx_);
-    const size_t num_nodes = static_cast<size_t>(num_nodes_);
     const size_t max_idx = std::max(num_e_idx, num_nodes);
 
     if (max_idx < std::numeric_limits<idx_t>::max()) {

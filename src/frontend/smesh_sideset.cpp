@@ -428,7 +428,7 @@ namespace smesh {
             return 0;
         }
         const enum ElemType et = mesh->element_type(sideset->block_id());
-        if (elem_sides_homogeneous(et) || sideset->size() == 0) {
+        if (elem_sides_homogeneous(et)) {
             parts[0] = sideset;
             return 1;
         }
@@ -446,16 +446,22 @@ namespace smesh {
             }
         }
 
+        // Which kinds of side the sideset has on any rank: the parts are the same on every rank,
+        // so the collectives each part takes (writing it, a mesh made from it) stay in step on a
+        // rank that sees only one kind, or none.
+        int has_kind[2] = {n_tri > 0, n_quad > 0};
+        mesh->comm()->max(has_kind, 2, SMESH_INT32);
+
         int n_parts = 0;
         for (int want_tri = 1; want_tri >= 0; --want_tri) {
             const ptrdiff_t n_keep = want_tri ? n_tri : n_quad;
-            if (n_keep == 0) {
+            if (!has_kind[want_tri ? 0 : 1]) {
                 continue;
             }
             auto           np   = create_host_buffer<element_idx_t>((size_t)n_keep);
             auto           nl   = create_host_buffer<i16>((size_t)n_keep);
-            element_idx_t *d_np = np->data();
-            i16           *d_nl = nl->data();
+            element_idx_t *d_np = n_keep > 0 ? np->data() : nullptr;
+            i16           *d_nl = n_keep > 0 ? nl->data() : nullptr;
             ptrdiff_t      o    = 0;
             for (ptrdiff_t i = 0; i < n; ++i) {
                 const int is_tri = (side_type(et, lfi[i]) == TRI3);
@@ -1974,13 +1980,10 @@ namespace smesh {
         if (!mesh || !mesh->comm() || mesh->comm()->size() <= 1 || !mesh->is_distributed() || !mesh->distributed()) {
             return local;
         }
-        auto nmap_buf = mesh->distributed()->node_mapping();
-        if (!nmap_buf || nmap_buf->size() == 0) {
-            return local;
-        }
-
-        const large_idx_t *const nmap          = nmap_buf->data();
-        const ptrdiff_t          n_local_nodes = mesh->n_nodes();
+        // A rank without nodes takes part all the same: the gathers below are collective.
+        auto                     nmap_buf      = mesh->distributed()->node_mapping();
+        const large_idx_t *const nmap          = (nmap_buf && nmap_buf->size() > 0) ? nmap_buf->data() : nullptr;
+        const ptrdiff_t          n_local_nodes = nmap ? mesh->n_nodes() : 0;
         const ptrdiff_t          n_local_ids   = (local && local->size() > 0) ? (ptrdiff_t)local->size() : 0;
 
         auto      send  = create_host_buffer<large_idx_t>((size_t)n_local_ids);

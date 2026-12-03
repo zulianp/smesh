@@ -33,6 +33,70 @@
 
 namespace smesh {
 
+// Rank 0's paths on every rank. A folder listed by each rank for itself can differ between ranks
+// (a file system's caches), and the files found decide which collective reads follow.
+static inline std::vector<Path> broadcast_paths(MPI_Comm comm, const std::vector<Path> &paths) {
+  int rank = 0, size = 1;
+  MPI_Comm_rank(comm, &rank);
+  MPI_Comm_size(comm, &size);
+  if (size <= 1) {
+    return paths;
+  }
+  std::string packed;
+  if (rank == 0) {
+    for (const auto &path : paths) {
+      packed += path.to_string();
+      packed.push_back('\0');
+    }
+  }
+  long long n = (long long)packed.size();
+  SMESH_MPI_CATCH(MPI_Bcast(&n, 1, MPI_LONG_LONG, 0, comm));
+  packed.resize((size_t)n);
+  if (n > 0) {
+    SMESH_MPI_CATCH(MPI_Bcast(packed.data(), (int)n, MPI_CHAR, 0, comm));
+  }
+  std::vector<Path> out;
+  for (size_t begin = 0; begin < packed.size();) {
+    const size_t end = packed.find('\0', begin);
+    out.emplace_back(packed.substr(begin, end - begin));
+    begin = end + 1;
+  }
+  return out;
+}
+
+// A mesh folder's sizes, from its first connectivity and coordinate files, as rank 0 finds them:
+// they choose the index type, and so the reader, every rank must take.
+template <typename idx_t, typename geom_t>
+static int mesh_folder_sizes(MPI_Comm comm, const Path &folder, size_t *num_e_idx,
+                             size_t *num_nodes) {
+  int rank = 0;
+  MPI_Comm_rank(comm, &rank);
+  long long probe[3] = {0, 0, 0}; // found, the elements' index count, the node count
+  if (rank == 0) {
+    std::vector<Path> i_files =
+        detect_files(folder / "i0.*", {"raw", "int16", "int32", "int64"});
+    std::vector<Path> x_files =
+        detect_files(folder / "x*.*", {"raw", "float16", "float32", "float64"});
+    if (!i_files.empty() && !x_files.empty()) {
+      probe[0] = 1;
+      probe[1] = array_count_from_file(i_files[0], sizeof(idx_t));
+      probe[2] = array_count_from_file(x_files[0], sizeof(geom_t));
+    }
+  }
+  SMESH_MPI_CATCH(MPI_Bcast(probe, 3, MPI_LONG_LONG, 0, comm));
+  if (!probe[0]) {
+    SMESH_ERROR("No mesh files found in folder %s\n", folder.c_str());
+    return SMESH_FAILURE;
+  }
+  if (probe[1] < 0 || probe[2] < 0) {
+    SMESH_ERROR("Cannot size the mesh arrays in folder %s\n", folder.c_str());
+    return SMESH_FAILURE;
+  }
+  *num_e_idx = static_cast<size_t>(probe[1]);
+  *num_nodes = static_cast<size_t>(probe[2]);
+  return SMESH_SUCCESS;
+}
+
 template <typename Index, typename T>
 SMESH_INLINE void array_remap_scatter(const ptrdiff_t n,
                                       const Index *SMESH_RESTRICT const mapping,
@@ -389,8 +453,11 @@ int mesh_block_from_folder(MPI_Comm comm, const Path &folder,
                            ptrdiff_t *const n_global_elements_out) {
   SMESH_TRACE_SCOPE("mesh_block_from_folder");
 
-  std::vector<Path> i_files =
-      detect_files(folder / "i*.*", {"raw", "int16", "int32", "int64"});
+  int rank = 0;
+  MPI_Comm_rank(comm, &rank);
+  const std::vector<Path> i_files = broadcast_paths(
+      comm, rank == 0 ? detect_files(folder / "i*.*", {"raw", "int16", "int32", "int64"})
+                      : std::vector<Path>());
 
   std::map<int, std::vector<Path>> by_index;
   int max_ii = -1;
@@ -494,7 +561,10 @@ int mesh_coordinates_from_folder(MPI_Comm comm, const Path &folder,
                                  ptrdiff_t *n_global_nodes_out) {
   SMESH_TRACE_SCOPE("mesh_coordinates_from_folder");
 
-  std::vector<Path> points_paths = select_coordinate_files(folder);
+  int rank = 0;
+  MPI_Comm_rank(comm, &rank);
+  const std::vector<Path> points_paths = broadcast_paths(
+      comm, rank == 0 ? select_coordinate_files(folder) : std::vector<Path>());
   const int ndims = static_cast<int>(points_paths.size());
   if (!ndims) {
     SMESH_ERROR("No coordinates found in input folder %s\n", folder.c_str());
@@ -687,7 +757,8 @@ int mesh_create_parallel(
   local2global = local2global_with_aura;
   local2global_size = n_owned + n_ghosts + n_aura_nodes;
 
-  SMESH_ASSERT(n_ghosts + n_aura_nodes > 0 || comm_size == 1);
+  // No ghosts or aura is a rank of its own (no elements, or a part touching no other rank); the
+  // import below takes zero counts.
   idx_t *ghost_and_aura_to_owned =
       (idx_t *)SMESH_ALLOC((n_ghosts + n_aura_nodes) * sizeof(idx_t));
   collect_ghost_and_aura_import_indices(
@@ -840,24 +911,11 @@ int mesh_from_folder(
         ghosts_out);
   } else {
 
-    std::vector<Path> i_files =
-        detect_files(folder / "i0.*", {"raw", "int16", "int32", "int64"});
-    std::vector<Path> x_files =
-        detect_files(folder / "x*.*", {"raw", "float16", "float32", "float64"});
-
-    if (i_files.empty() || x_files.empty()) {
-      SMESH_ERROR("No mesh files found in folder %s\n", folder.c_str());
+    size_t num_e_idx = 0, num_nodes = 0;
+    if (mesh_folder_sizes<idx_t, geom_t>(comm, folder, &num_e_idx, &num_nodes) !=
+        SMESH_SUCCESS) {
       return SMESH_FAILURE;
     }
-
-    const ptrdiff_t num_e_idx_ = array_count_from_file(i_files[0], sizeof(idx_t));
-    const ptrdiff_t num_nodes_ = array_count_from_file(x_files[0], sizeof(geom_t));
-    if (num_e_idx_ < 0 || num_nodes_ < 0) {
-      SMESH_ERROR("Cannot size the mesh arrays in folder %s\n", folder.c_str());
-      return SMESH_FAILURE;
-    }
-    const size_t num_e_idx = static_cast<size_t>(num_e_idx_);
-    const size_t num_nodes = static_cast<size_t>(num_nodes_);
     const size_t max_idx = std::max(num_e_idx, num_nodes);
 
     // printf("max_idx: %ld\n", max_idx);
