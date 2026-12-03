@@ -9,8 +9,7 @@
 //
 // An Exchange destroyed with a gather pending gives it up. The surviving Exchange has a gather
 // pending at MPI_Finalize (a ghost node owned by the next rank), which MPI_Finalize gives up: its
-// handles are freed all the same, the caller's ghost is not written (it would be by gather_wait),
-// and no interposed call may come after MPI_Finalize.
+// handles are freed all the same, and no interposed call may come after MPI_Finalize.
 //
 // Where the interposition sees none of smesh's calls (macOS's two-level namespace binds them to
 // the MPI library) the test can prove nothing and is skipped (77, ctest's SKIP_RETURN_CODE).
@@ -170,12 +169,10 @@ int main(int argc, char *argv[]) {
     std::vector<f64>          values((size_t)n_owned + 1, -1);  // The survivor's gather's.
     int                       err  = 0;
     int                       rank = 0;
-    int                       size = 1;
     {
         auto context = initialize(argc, argv);
         auto comm    = context->communicator();
         rank         = comm->rank();
-        size         = comm->size();
 
         // Made once per (type, count) and operation, then reused.
         for (int repeat = 0; repeat < 2; repeat++) {
@@ -231,15 +228,6 @@ int main(int argc, char *argv[]) {
                 live_ops.size(),
                 live_comms.size(),
                 live_keyvals);
-        err = 1;
-    }
-
-    // The gather given up wrote nothing into the caller's array: it receives into the exchange's.
-    if (size > 1 && values[(size_t)n_owned] != -1) {
-        fprintf(stderr,
-                "[%d] the gather given up at MPI_Finalize wrote the caller's ghost: %g\n",
-                rank,
-                values[(size_t)n_owned]);
         err = 1;
     }
 

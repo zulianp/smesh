@@ -561,13 +561,13 @@ int Exchange::gather_begin(T *const inout, const ptrdiff_t block_size, void *con
   const ExecutionSpace es = impl_->execution_space;
   // Pack: recv_count/displs are used as send side for gather (see exchange_gather).
   ensure_exchange_buffer<T>(impl_->send_buffer, recv_total * block_size, es);
-  // Received into the exchange's buffer, ghosts only too, and unpacked by gather_wait: the
-  // caller's array is not written while the messages are in MPI's (or NCCL's) hands, so a gather
-  // given up (an exchange destroyed or finalized with it pending) writes nothing there.
-  ensure_exchange_buffer<T>(impl_->recv_buffer, send_total * block_size, es);
+  if (!ghosts_only) {
+    ensure_exchange_buffer<T>(impl_->recv_buffer, send_total * block_size, es);
+  }
 
   T *const send_buf = (T *)impl_->send_buffer->data();
-  T *const recv_buf = (T *)impl_->recv_buffer->data();
+  T *const recv_buf =
+      ghosts_only ? nullptr : (T *)impl_->recv_buffer->data();
 
   const idx_t *const gather_idx = impl_->sparse_idx->data();
 #if defined(SMESH_ENABLE_CUDA)
@@ -594,7 +594,11 @@ int Exchange::gather_begin(T *const inout, const ptrdiff_t block_size, void *con
     }
   }
 
-  T *const recv_ptr = recv_buf;
+  // Ghosts only: received in place, into the caller's ghosts, which must therefore outlive the
+  // gather (smesh_exchange.hpp). Receiving into the exchange's buffer and copying in gather_wait
+  // costs 12-15% of a host gather (Alps, 4 and 8 ranks, 2k-256k ghosts).
+  T *const recv_ptr =
+      ghosts_only ? &inout[impl_->n_owned_nodes * block_size] : recv_buf;
 
   // Counted in elements of T, in messages of at most INT_MAX of them.
   auto post = [&](const bool send, T *const buf, const i64 n, const int rank) -> int {
@@ -653,7 +657,7 @@ int Exchange::gather_begin(T *const inout, const ptrdiff_t block_size, void *con
   impl_->gather_pending = true;
   const ptrdiff_t bs = block_size;
   const bool use_aura = !ghosts_only;
-  impl_->gather_finish = [this, inout, bs, use_aura, recv_buf, send_total, stream]() -> int {
+  impl_->gather_finish = [this, inout, bs, use_aura, recv_buf, stream]() -> int {
     SMESH_UNUSED(stream);  // the device unpack's
     // Blocks: a gather the caller finishes was posted in full, and its peers post theirs.
     SMESH_MPI_CATCH(MPI_Waitall((int)impl_->gather_requests.size(),
@@ -662,22 +666,7 @@ int Exchange::gather_begin(T *const inout, const ptrdiff_t block_size, void *con
     impl_->gather_requests.clear();
     impl_->gather_recv_requests = 0;
     impl_->gather_device_posted = false;
-    if (!use_aura) {
-      // The ghosts follow the owned nodes, in the order received.
-      T *const ghosts = &inout[impl_->n_owned_nodes * bs];
-#if defined(SMESH_ENABLE_CUDA)
-      if (impl_->execution_space == EXECUTION_SPACE_DEVICE) {
-        if (device::copy_bytes((size_t)(send_total * bs) * sizeof(T), recv_buf, ghosts, stream) !=
-            SMESH_SUCCESS) {
-          return SMESH_FAILURE;
-        }
-        impl_->gather_pending = false;
-        impl_->gather_finish = nullptr;
-        return SMESH_SUCCESS;
-      }
-#endif
-      std::copy(recv_buf, recv_buf + send_total * bs, ghosts);
-    } else {
+    if (use_aura) {
       const int size_local = impl_->comm->size();
       const ptrdiff_t n_import = impl_->send_displs->data()[size_local];
 #if defined(SMESH_ENABLE_CUDA)

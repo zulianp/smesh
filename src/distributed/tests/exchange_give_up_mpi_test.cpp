@@ -4,9 +4,6 @@
 // (a) Rank 0 posts a gather no peer matches, and the exchange outlives MPI_Finalize.
 // Their messages, 8 MiB, take MPI's rendezvous path, where a send completes only once matched.
 // Neither may hang, here or in MPI_Finalize.
-//
-// (c) A ghosts-only gather writes the caller's ghosts only in gather_wait: before, after the
-// messages have had every chance to arrive, they still hold what they held.
 
 #include "smesh_communicator.hpp"
 #include "smesh_context.hpp"
@@ -51,32 +48,6 @@ int main(int argc, char *argv[]) {
         auto context = initialize(argc, argv);
         auto comm    = context->communicator();
         rank         = comm->rank();
-        const int size = comm->size();
-
-        // (c) The ghosts are written by gather_wait, not before.
-        {
-            const ptrdiff_t  n = 4;
-            auto             x = make_exchange(comm, n, n);
-            std::vector<f64> v((size_t)(2 * n), -1);
-            for (ptrdiff_t i = 0; i < n; i++) v[(size_t)i] = rank * 10.0 + (double)i;
-            SMESH_TEST_ASSERT(x->gather_begin(v.data()) == SMESH_SUCCESS);
-            MPI_Barrier(comm->get());  // Every rank has posted; then give MPI time to deliver.
-            MPI_Barrier(comm->get());
-            for (ptrdiff_t i = n; i < (size > 1 ? 2 * n : n); i++) {
-                if (v[(size_t)i] != -1) {
-                    fprintf(stderr, "[%d] ghost %ld written before gather_wait\n", rank, (long)i);
-                    err = 1;
-                }
-            }
-            SMESH_TEST_ASSERT(x->gather_wait() == SMESH_SUCCESS);
-            const int next = (rank + 1) % size;
-            for (ptrdiff_t i = 0; size > 1 && i < n; i++) {
-                if (v[(size_t)(n + i)] != next * 10.0 + (double)i) {
-                    fprintf(stderr, "[%d] ghost %ld is %g after gather_wait\n", rank, (long)i, v[(size_t)(n + i)]);
-                    err = 1;
-                }
-            }
-        }
 
         // (b) Posted by rank 0 alone, then the exchange is destroyed.
         {
