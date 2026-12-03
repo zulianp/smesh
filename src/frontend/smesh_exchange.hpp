@@ -50,6 +50,10 @@ public:
   /// On the device the pack, NCCL's messages and the unpack at gather_wait are queued on `stream`
   /// (a cudaStream_t; null: the legacy default stream), and only that stream is waited for before
   /// MPI reads the packed buffer.
+  /// `inout` must stay valid until gather_wait returns, or the gather is given up (the exchange
+  /// destroyed, or MPI finalized, with it pending; that never waits on peers): a ghosts-only
+  /// gather receives into its ghosts in place, and a message that has arrived meanwhile is written
+  /// there. One given up writes nothing after.
   template <typename T>
   int gather_begin(T *const inout, const ptrdiff_t block_size = 1, void *const stream = nullptr);
   /// Wait for a pending gather_begin and unpack into ghost/aura slots, on gather_begin's stream.
