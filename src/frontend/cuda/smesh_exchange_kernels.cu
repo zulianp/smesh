@@ -99,6 +99,13 @@ int scatter_by_index(const ptrdiff_t n, const ptrdiff_t block_size,
   return copy<Scatter>(n, block_size, element_size, idx, in, out, stream);
 }
 
+int copy_bytes(const size_t nbytes, const void *const in, void *const out, void *const stream) {
+  if (nbytes == 0) return SMESH_SUCCESS;
+  SMESH_CUDA_CHECK(cudaMemcpyAsync(out, in, nbytes, cudaMemcpyDeviceToDevice,
+                                   static_cast<cudaStream_t>(stream)));
+  return SMESH_SUCCESS;
+}
+
 int synchronize(void *const stream) {
   SMESH_CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
   return SMESH_SUCCESS;

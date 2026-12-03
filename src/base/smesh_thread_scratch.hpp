@@ -26,6 +26,9 @@ class ThreadScratch {
     struct Node;
 
 public:
+    // The calling thread's payload, unguarded: release_all and the release at exit free it unless
+    // a Use of it is alive. So release_all must not be called while other threads work with
+    // payloads they took by get() alone, and exit must not come while they do.
     static Payload &get() { return node().payload; }
 
     // The calling thread's payload, in use while this lives (nested uses on one thread are fine).

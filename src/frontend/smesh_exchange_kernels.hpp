@@ -20,6 +20,10 @@ int scatter_by_index(const ptrdiff_t n, const ptrdiff_t block_size,
                      const size_t element_size, const idx_t *const idx,
                      const void *const in, void *const out, void *const stream);
 
+/// Copies `nbytes` from `in` to `out`, both on the device, queued on `stream`: a ghosts-only
+/// gather's unpack, from the exchange's receive buffer into the caller's ghosts.
+int copy_bytes(const size_t nbytes, const void *const in, void *const out, void *const stream);
+
 /// Waits for the work queued on `stream`, as before handing its memory to MPI.
 int synchronize(void *const stream);
 

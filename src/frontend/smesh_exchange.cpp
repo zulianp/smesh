@@ -124,10 +124,10 @@ static bool mpi_takes_device_memory() {
 #if defined(SMESH_ENABLE_MPI)
 namespace {
 // The exchanges alive (their Impl), listed so that one still alive when MPI is finalized (an
-// exchange that outlives the context) gives up its gather inside MPI_Finalize (at_mpi_finalize):
-// a pending gather's messages are completed, then its communicator freed, after which the
-// exchange holds MPI_COMM_NULL. The list and its lock are trivially destructible, so an exchange
-// destroyed by a static's destructor still finds them.
+// exchange that outlives the context) gives up its gather inside MPI_Finalize (at_mpi_finalize),
+// then frees its communicator, after which the exchange holds MPI_COMM_NULL. The list and its lock
+// are trivially destructible, so an exchange destroyed by a static's destructor still finds them.
+// The lock is held only to link and unlink, never across an MPI call.
 std::atomic_flag gathers_lock = ATOMIC_FLAG_INIT;
 Exchange::Impl *gathers_head = nullptr;
 
@@ -142,6 +142,7 @@ struct GathersLock {
 void release_gathers();
 void hold_gather(Exchange::Impl *impl);
 void drop_gather(Exchange::Impl *impl);
+bool give_up_gather(Exchange::Impl *impl, bool keep);
 } // namespace
 #endif
 
@@ -177,8 +178,12 @@ public:
   std::vector<Peer> gather_sends;
   std::vector<Peer> gather_recvs;
   std::vector<MPI_Request> gather_requests;
+  // The receives' requests come first in gather_requests, this many of them.
+  size_t gather_recv_requests{0};
   MPI_Comm gather_comm{MPI_COMM_NULL};
   bool gather_pending{false};
+  // NCCL's messages of a pending device gather were queued on its stream.
+  bool gather_device_posted{false};
 #if defined(SMESH_ENABLE_CUDA)
   // With the communicator's device communication enabled, a device exchange's messages to peers
   // on this node by NCCL, queued on the stream; to the others (any_remote) by GPU-aware MPI.
@@ -205,12 +210,10 @@ public:
     int finalized = 0;
     MPI_Finalized(&finalized);
     if (finalized) return;
-    // A pending gather's messages are completed, not unpacked: gather_finish would reach this
-    // through its Exchange, whose impl_ is already null here.
-    if (!gather_requests.empty()) {
-      MPI_Waitall((int)gather_requests.size(), gather_requests.data(), MPI_STATUSES_IGNORE);
-    }
-    if (gather_comm != MPI_COMM_NULL) {
+    // A gather still pending, or posted in part, is given up without waiting for its peers, which
+    // may never post theirs (give_up_gather); unless that left nothing behind, the communicator is
+    // kept with the buffers.
+    if (give_up_gather(this, true) && gather_comm != MPI_COMM_NULL) {
       MPI_Comm_free(&gather_comm);
     }
 #endif
@@ -219,31 +222,112 @@ public:
 
 #if defined(SMESH_ENABLE_MPI)
 namespace {
-// In MPI_Finalize: completes each listed exchange's pending gather (its peers posted theirs, so the
-// messages complete) without unpacking it, its buffers possibly gone, and frees its communicator.
-void release_gathers() {
-  GathersLock lock;
-  for (Exchange::Impl *impl = gathers_head; impl;) {
-    Exchange::Impl *const next = impl->gathers_next;
-    if (!impl->gather_requests.empty()) {
-      MPI_Waitall((int)impl->gather_requests.size(), impl->gather_requests.data(),
-                  MPI_STATUSES_IGNORE);
-      impl->gather_requests.clear();
+// What a destroyed exchange's gather, given up with messages still in MPI's (or NCCL's) hands,
+// leaves behind, kept until MPI_Finalize releases it (release_kept): the buffers a send never
+// matched or NCCL's queued messages still use, and the communicator, whose context a new one must
+// not take over while a peer's message may still arrive on it (a cancelled receive's).
+struct Kept {
+  std::vector<SharedBuffer<char>> buffers;
+  std::vector<MPI_Comm> comms;
+};
+
+std::atomic_flag kept_lock = ATOMIC_FLAG_INIT;
+
+Kept &kept() {
+  static Kept k;
+  return k;
+}
+
+void release_kept() {
+  Kept k;
+  while (kept_lock.test_and_set(std::memory_order_acquire)) {
+  }
+  std::swap(k, kept());
+  kept_lock.clear(std::memory_order_release);
+  for (MPI_Comm &comm : k.comms) MPI_Comm_free(&comm);
+}
+
+void keep_until_finalize(Exchange::Impl *const impl, const bool buffers) {
+  at_mpi_finalize(&release_kept);
+  while (kept_lock.test_and_set(std::memory_order_acquire)) {
+  }
+  if (buffers && impl->send_buffer) kept().buffers.push_back(impl->send_buffer);
+  if (buffers && impl->recv_buffer) kept().buffers.push_back(impl->recv_buffer);
+  if (impl->gather_comm != MPI_COMM_NULL) kept().comms.push_back(impl->gather_comm);
+  kept_lock.clear(std::memory_order_release);
+  impl->gather_comm = MPI_COMM_NULL;
+}
+
+// Gives up the gather an exchange has pending or posted in part, without waiting for any peer, as
+// one being destroyed or finalized must: a peer may never post its side. A request that has
+// completed is done with. A receive that has not is cancelled, which completes locally (MPI_Wait
+// returns whatever its peer does), so it writes nothing after this. A send that has not is
+// released to MPI (MPI_Request_free). With `keep` (an exchange being destroyed), unless nothing
+// was left behind, its communicator is kept until MPI_Finalize, and its buffers too if a send was
+// left or NCCL's messages are queued. What was cancelled or left is reported on stderr. Returns
+// whether nothing was left behind.
+bool give_up_gather(Exchange::Impl *const impl, const bool keep) {
+  int cancelled = 0, sends_left = 0;
+  auto &requests = impl->gather_requests;
+  for (size_t i = 0; i < requests.size(); i++) {
+    if (requests[i] == MPI_REQUEST_NULL) continue;
+    int done = 0;
+    MPI_Test(&requests[i], &done, MPI_STATUS_IGNORE);
+    if (done) continue;
+    if (i < impl->gather_recv_requests) {
+      MPI_Cancel(&requests[i]);
+      MPI_Status status;
+      MPI_Wait(&requests[i], &status);
+      int was_cancelled = 0;
+      MPI_Test_cancelled(&status, &was_cancelled);
+      cancelled += was_cancelled;
+    } else {
+      MPI_Request_free(&requests[i]);
+      sends_left++;
     }
+  }
+  requests.clear();
+  impl->gather_recv_requests = 0;
+  const bool device_posted = impl->gather_device_posted;
+  impl->gather_device_posted = false;
+  const bool clean = !cancelled && !sends_left && !device_posted;
+  if (keep && !clean) keep_until_finalize(impl, sends_left || device_posted);
+  if (!clean) {
+    fprintf(stderr,
+            "smesh::Exchange: a gather was given up before it was finished: %d receives "
+            "cancelled, %d sends never completed%s\n",
+            cancelled, sends_left,
+            device_posted ? ", NCCL's messages left on the stream" : "");
+  }
+  return clean;
+}
+
+// In MPI_Finalize: gives up each listed exchange's gather (give_up_gather; the exchange keeps its
+// buffers) and frees its communicator. The list is taken under the lock, which no MPI call holds.
+// An exchange may not be destroyed meanwhile on another thread.
+void release_gathers() {
+  Exchange::Impl *head = nullptr;
+  {
+    GathersLock lock;
+    head = gathers_head;
+    gathers_head = nullptr;
+    for (Exchange::Impl *impl = head; impl; impl = impl->gathers_next) impl->gathers_listed = false;
+  }
+  for (Exchange::Impl *impl = head; impl;) {
+    Exchange::Impl *const next = impl->gathers_next;
+    impl->gathers_prev = impl->gathers_next = nullptr;
+    give_up_gather(impl, false);
     if (impl->gather_pending) {
       // Fails, without SMESH_ERROR: MPI_Abort may not be called once MPI is finalized.
       impl->gather_finish = []() -> int {
-        fprintf(stderr, "Exchange::gather_wait: MPI was finalized while the gather was pending; its "
-                        "messages were completed then, but not unpacked\n");
+        fprintf(stderr, "Exchange::gather_wait: MPI was finalized while the gather was pending; "
+                        "it was given up then\n");
         return SMESH_FAILURE;
       };
     }
     if (impl->gather_comm != MPI_COMM_NULL) MPI_Comm_free(&impl->gather_comm);
-    impl->gathers_prev = impl->gathers_next = nullptr;
-    impl->gathers_listed = false;
     impl = next;
   }
-  gathers_head = nullptr;
 }
 
 void hold_gather(Exchange::Impl *const impl) {
@@ -477,13 +561,13 @@ int Exchange::gather_begin(T *const inout, const ptrdiff_t block_size, void *con
   const ExecutionSpace es = impl_->execution_space;
   // Pack: recv_count/displs are used as send side for gather (see exchange_gather).
   ensure_exchange_buffer<T>(impl_->send_buffer, recv_total * block_size, es);
-  if (!ghosts_only) {
-    ensure_exchange_buffer<T>(impl_->recv_buffer, send_total * block_size, es);
-  }
+  // Received into the exchange's buffer, ghosts only too, and unpacked by gather_wait: the
+  // caller's array is not written while the messages are in MPI's (or NCCL's) hands, so a gather
+  // given up (an exchange destroyed or finalized with it pending) writes nothing there.
+  ensure_exchange_buffer<T>(impl_->recv_buffer, send_total * block_size, es);
 
   T *const send_buf = (T *)impl_->send_buffer->data();
-  T *const recv_buf =
-      ghosts_only ? nullptr : (T *)impl_->recv_buffer->data();
+  T *const recv_buf = (T *)impl_->recv_buffer->data();
 
   const idx_t *const gather_idx = impl_->sparse_idx->data();
 #if defined(SMESH_ENABLE_CUDA)
@@ -510,8 +594,7 @@ int Exchange::gather_begin(T *const inout, const ptrdiff_t block_size, void *con
     }
   }
 
-  T *const recv_ptr =
-      ghosts_only ? &inout[impl_->n_owned_nodes * block_size] : recv_buf;
+  T *const recv_ptr = recv_buf;
 
   // Counted in elements of T, in messages of at most INT_MAX of them.
   auto post = [&](const bool send, T *const buf, const i64 n, const int rank) -> int {
@@ -547,6 +630,7 @@ int Exchange::gather_begin(T *const inout, const ptrdiff_t block_size, void *con
       }
     }
     device.group_end();
+    impl_->gather_device_posted = true;
   }
 #endif
   impl_->gather_requests.clear();
@@ -557,6 +641,7 @@ int Exchange::gather_begin(T *const inout, const ptrdiff_t block_size, void *con
       return SMESH_FAILURE;
     }
   }
+  impl_->gather_recv_requests = impl_->gather_requests.size();
   for (const auto &peer : impl_->gather_sends) {
     if (peer.on_node) continue;
     if (post(true, send_buf + peer.offset * block_size, peer.count * block_size,
@@ -568,13 +653,31 @@ int Exchange::gather_begin(T *const inout, const ptrdiff_t block_size, void *con
   impl_->gather_pending = true;
   const ptrdiff_t bs = block_size;
   const bool use_aura = !ghosts_only;
-  impl_->gather_finish = [this, inout, bs, use_aura, recv_buf, stream]() -> int {
+  impl_->gather_finish = [this, inout, bs, use_aura, recv_buf, send_total, stream]() -> int {
     SMESH_UNUSED(stream);  // the device unpack's
+    // Blocks: a gather the caller finishes was posted in full, and its peers post theirs.
     SMESH_MPI_CATCH(MPI_Waitall((int)impl_->gather_requests.size(),
                                 impl_->gather_requests.data(),
                                 MPI_STATUSES_IGNORE));
     impl_->gather_requests.clear();
-    if (use_aura) {
+    impl_->gather_recv_requests = 0;
+    impl_->gather_device_posted = false;
+    if (!use_aura) {
+      // The ghosts follow the owned nodes, in the order received.
+      T *const ghosts = &inout[impl_->n_owned_nodes * bs];
+#if defined(SMESH_ENABLE_CUDA)
+      if (impl_->execution_space == EXECUTION_SPACE_DEVICE) {
+        if (device::copy_bytes((size_t)(send_total * bs) * sizeof(T), recv_buf, ghosts, stream) !=
+            SMESH_SUCCESS) {
+          return SMESH_FAILURE;
+        }
+        impl_->gather_pending = false;
+        impl_->gather_finish = nullptr;
+        return SMESH_SUCCESS;
+      }
+#endif
+      std::copy(recv_buf, recv_buf + send_total * bs, ghosts);
+    } else {
       const int size_local = impl_->comm->size();
       const ptrdiff_t n_import = impl_->send_displs->data()[size_local];
 #if defined(SMESH_ENABLE_CUDA)
