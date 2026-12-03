@@ -635,7 +635,12 @@ public:
 
   Impl() : device_points(std::make_shared<Points>()) {}
 
-  ~Impl() {}
+  // The dual graph is the one cache held by raw pointers.
+  ~Impl() {
+    SMESH_FREE(dual_ptr);
+    SMESH_FREE(dual_idx);
+    SMESH_FREE(dual_block);
+  }
 
   // Everything derived from the mesh that is indexed or valued by node number,
   // and so is wrong the moment the nodes are renumbered.
