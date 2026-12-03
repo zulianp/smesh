@@ -171,6 +171,11 @@ if(SMESH_ENABLE_HIP)
                             "platform was not given: configure a new build directory with -DCMAKE_HIP_PLATFORM=spirv")
     endif()
     if(CMAKE_HIP_PLATFORM STREQUAL "spirv")
+        # CMake compiles HIP for chipStar with -nogpulib, which leaves chipStar's device library
+        # (lib/hip-device-lib: __syncthreads, atomics, shuffles) out of the device code: the kernels
+        # then fail to load ("Unresolved Symbol"). Without the flag clang links it, as hipcc does.
+        # (As sfem does: a standalone build otherwise cannot run its device tests.)
+        string(REPLACE " -nogpulib" "" CMAKE_HIP_COMPILE_OBJECT "${CMAKE_HIP_COMPILE_OBJECT}")
         message(STATUS "smesh: building the device path with HIP for SPIR-V (chipStar)")
     else()
         message(STATUS "smesh: building the device path with HIP for ${CMAKE_HIP_ARCHITECTURES}")

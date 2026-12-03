@@ -111,6 +111,10 @@ namespace smesh {
                 return nullptr;
             }
 
+#if defined(__HIP_PLATFORM_SPIRV__)
+            // Only while a context will release it (require_context_teardown), else a loud failure.
+            require_context_teardown("smesh sshex8 restriction: ShapeInterpolationPool");
+#endif
             if (empty_slot->init(steps, padding) != SMESH_SUCCESS) {
                 return nullptr;
             }

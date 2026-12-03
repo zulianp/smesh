@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -119,6 +120,41 @@ static bool mpi_takes_device_memory() {
 }
 #endif
 
+#if defined(SMESH_ENABLE_MPI)
+namespace {
+// The gather communicators of the exchanges alive: one still held when MPI is finalized (an
+// exchange that outlives the context) is freed inside MPI_Finalize (at_mpi_finalize), after which
+// its exchange holds MPI_COMM_NULL.
+std::mutex &gather_comms_mutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::vector<MPI_Comm *> &gather_comms() {
+  static std::vector<MPI_Comm *> comms;
+  return comms;
+}
+
+void release_gather_comms() {
+  std::lock_guard<std::mutex> lock(gather_comms_mutex());
+  for (MPI_Comm *const comm : gather_comms()) MPI_Comm_free(comm);
+  gather_comms().clear();
+}
+
+void hold_gather_comm(MPI_Comm *const comm) {
+  at_mpi_finalize(&release_gather_comms);
+  std::lock_guard<std::mutex> lock(gather_comms_mutex());
+  gather_comms().push_back(comm);
+}
+
+void drop_gather_comm(MPI_Comm *const comm) {
+  std::lock_guard<std::mutex> lock(gather_comms_mutex());
+  auto &comms = gather_comms();
+  comms.erase(std::remove(comms.begin(), comms.end(), comm), comms.end());
+}
+} // namespace
+#endif
+
 class Exchange::Impl {
 public:
   ExchangeScope exchange_scope = ExchangeScope::GhostsOnly;
@@ -171,6 +207,8 @@ public:
     }
     int finalized = 0;
     MPI_Finalized(&finalized);
+    // Null if MPI_Finalize freed it already (release_gather_comms).
+    if (gather_comm != MPI_COMM_NULL) drop_gather_comm(&gather_comm);
     if (gather_comm != MPI_COMM_NULL && !finalized) {
       MPI_Comm_free(&gather_comm);
     }
@@ -316,6 +354,7 @@ std::shared_ptr<Exchange> Exchange::create(
   ret->impl_->gather_requests.reserve(ret->impl_->gather_sends.size() +
                                       ret->impl_->gather_recvs.size());
   SMESH_MPI_CATCH(MPI_Comm_dup(comm->get(), &ret->impl_->gather_comm));
+  hold_gather_comm(&ret->impl_->gather_comm);
 
   return ret;
 }
