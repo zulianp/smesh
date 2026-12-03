@@ -386,6 +386,25 @@ if(SMESH_ENABLE_TESTING)
                     set_tests_properties("${_test_target}_np${_np}" PROPERTIES SKIP_RETURN_CODE 77)
                 endif()
             endforeach()
+        elseif(_test_target STREQUAL "device_communicator_failure_probe")
+            # Death tests: the device communicator's set-up failing on rank 1 (its allocation, NCCL's
+            # set-up, the first reduction) must end the job with its message, never hang.
+            if(SMESH_ENABLE_MPI AND SMESH_ENABLE_NCCL)
+                foreach(_np 2 4)
+                    foreach(_stage alloc init connect)
+                        set(_command ${CMAKE_COMMAND} -E env SMESH_DEVICE_COMMUNICATOR_FAIL=1:${_stage}
+                                     ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${_np} ${MPIEXEC_PREFLAGS}
+                                     $<TARGET_FILE:${_test_target}> ${MPIEXEC_POSTFLAGS})
+                        list(JOIN _command "|" _command)
+                        add_test(NAME "${_test_target}_${_stage}_np${_np}"
+                            COMMAND ${CMAKE_COMMAND} "-DSMESH_COMMAND=${_command}"
+                                    "-DSMESH_EXPECT=DeviceCommunicator set-up" -DSMESH_TIMEOUT=60
+                                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/smesh_expect_abort.cmake)
+                        set_tests_properties("${_test_target}_${_stage}_np${_np}" PROPERTIES
+                            LABELS "mpi" PROCESSORS ${_np} TIMEOUT 120)
+                    endforeach()
+                endforeach()
+            endif()
         else()
             add_test(NAME "${_test_target}" COMMAND "${_test_target}")
             if(_test_source MATCHES "/src/compression/")
