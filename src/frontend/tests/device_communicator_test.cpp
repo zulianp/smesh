@@ -128,6 +128,47 @@ int test_messages() {
   return SMESH_TEST_SUCCESS;
 }
 
+// On a communicator of its own: ranks 0 and 1 exchange a message while the other ranks never use
+// theirs (the set-up connects every rank of the node; a connection at the first use waited for the
+// idle ranks). Freeing the MPI communicator forgets its device communicator: MPI reuses handles.
+int test_idle_ranks_and_free() {
+  auto world = Communicator::world();
+  MPI_Comm dup;
+  MPI_Comm_dup(world->get(), &dup);
+  const MPI_Comm handle = dup;
+  auto comm = Communicator::wrap(dup);
+  comm->enable_device();
+  auto device = comm->device();
+  SMESH_TEST_ASSERT(device != nullptr);
+  const int rank = comm->rank();
+  long wrong = 0;
+  if (comm->size() > 1 && device->node_rank(0) >= 0 && device->node_rank(1) >= 0 && rank < 2) {
+    constexpr int n = 1000;
+    double *send = nullptr, *recv = nullptr;
+    SMESH_TEST_ASSERT(cudaMalloc(&send, n * sizeof(double)) == cudaSuccess);
+    SMESH_TEST_ASSERT(cudaMalloc(&recv, n * sizeof(double)) == cudaSuccess);
+    std::vector<double> h(n);
+    for (int i = 0; i < n; i++) h[i] = rank * 1e6 + i;
+    cudaMemcpy(send, h.data(), n * sizeof(double), cudaMemcpyHostToDevice);
+    const int peer = 1 - rank;
+    device->group_begin();
+    device->recv(recv, n * sizeof(double), peer, nullptr);
+    device->send(send, n * sizeof(double), peer, nullptr);
+    device->group_end();
+    cudaMemcpy(h.data(), recv, n * sizeof(double), cudaMemcpyDeviceToHost);
+    for (int i = 0; i < n; i++) wrong += h[i] != peer * 1e6 + i;
+    cudaFree(send);
+    cudaFree(recv);
+  }
+  device = nullptr;
+  SMESH_TEST_ASSERT(world->sum(wrong) == 0);
+  MPI_Comm_free(&dup);
+  // A lookup only (no MPI call on the freed handle).
+  SMESH_TEST_ASSERT(Communicator::wrap(handle)->device() == nullptr);
+  if (!rank) printf("  idle ranks: no wait; freed communicator forgotten\n");
+  return SMESH_TEST_SUCCESS;
+}
+
 int test_reductions() {
   auto comm = Communicator::world();
   if (!comm->device()->whole()) return SMESH_TEST_SUCCESS;
@@ -143,6 +184,7 @@ int main(int argc, char *argv[]) {
   SMESH_RUN_TEST(test_node_ranks);
   SMESH_RUN_TEST(test_messages);
   SMESH_RUN_TEST(test_reductions);
+  SMESH_RUN_TEST(test_idle_ranks_and_free);
 #else
   SMESH_UNUSED(smesh_test_argc__);
   SMESH_UNUSED(smesh_test_argv__);

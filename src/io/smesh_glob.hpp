@@ -12,6 +12,8 @@ namespace smesh {
 	size_t count_files(const std::string_view &pattern);
 	int create_directory(const std::string_view &path);
 	int create_directory(const Path &path);
+	/// The folder and any of its parents missing (mkdir -p). Succeeds if it exists as a folder.
+	int create_directories(const Path &path);
 
 	size_t file_size(const Path &path);
 }

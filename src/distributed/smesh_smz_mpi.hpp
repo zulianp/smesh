@@ -16,6 +16,7 @@
 //
 // All functions are collective; every rank returns the same status.
 
+#include "smesh_alloc.hpp"
 #include "smesh_compression_options.hpp"
 #include "smesh_distributed_base.hpp"
 #include "smesh_path.hpp"
@@ -74,9 +75,13 @@ int smz_write_contiguous_convert(MPI_Comm comm, const Path &path, const T *x, pt
     if constexpr (std::is_same_v<FT, T>) {
         return smz_write_contiguous<T>(comm, path, x, n_local, n_global, opts);
     } else {
-        std::vector<FT> tmp(static_cast<size_t>(n_local));
-        for (ptrdiff_t i = 0; i < n_local; i++) tmp[size_t(i)] = static_cast<FT>(x[i]);
-        return smz_write_contiguous<FT>(comm, path, tmp.data(), n_local, n_global, opts);
+        // SMESH_ALLOC ends the job if it fails: a rank-local std::bad_alloc here would leave the
+        // other ranks waiting in the write's collectives.
+        FT *tmp = static_cast<FT *>(SMESH_ALLOC(static_cast<size_t>(n_local) * sizeof(FT)));
+        for (ptrdiff_t i = 0; i < n_local; i++) tmp[i] = static_cast<FT>(x[i]);
+        const int err = smz_write_contiguous<FT>(comm, path, tmp, n_local, n_global, opts);
+        SMESH_FREE(tmp);
+        return err;
     }
 }
 

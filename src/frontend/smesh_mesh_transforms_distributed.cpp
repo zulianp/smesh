@@ -75,9 +75,7 @@ static int finalize_ghosts_and_aura(const std::shared_ptr<Communicator> &comm,
     node_offsets    = create_host_buffer<ptrdiff_t>((size_t)size + 1);
     node_ownership_ranges(comm->get(), n_owned, node_offsets->data());
     ghosts_and_aura = create_host_buffer<idx_t>((size_t)(n_ghosts + n_aura));
-    if (n_ghosts + n_aura <= 0) {
-        return SMESH_SUCCESS;
-    }
+    // A rank without ghosts or aura takes part all the same: the renumbering below is collective.
     if (n_global < (ptrdiff_t)size) {
         fprintf(stderr, "mesh transform: node count smaller than communicator size\n");
         return SMESH_FAILURE;
@@ -312,8 +310,8 @@ static std::shared_ptr<Mesh> refine_edges_once(const std::shared_ptr<Mesh> &mesh
     const ptrdiff_t n_aura   = n_bkt[3];
     const ptrdiff_t n_local  = off[4];
     if (n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max()) {
-        fprintf(stderr, "refine: local node count exceeds idx_t\n");
-        return nullptr;
+        // Ends the job: a rank returning alone would leave the others in the collectives below.
+        SMESH_ERROR("refine: local node count exceeds idx_t\n");
     }
 
     auto         node_mapping = create_host_buffer<large_idx_t>((size_t)n_local);
@@ -539,10 +537,8 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
     const ptrdiff_t n_face_inc  = n_e_tot * (ptrdiff_t)n_faces_pe;
     const ptrdiff_t n_extra_inc = has_extra ? n_e_tot : 0;
     if (n_e_tot > (ptrdiff_t)std::numeric_limits<idx_t>::max()) {
-        SMESH_FREE(c_uo);
-        SMESH_FREE(c_ua);
-        fprintf(stderr, "promote: local element count exceeds idx_t\n");
-        return nullptr;
+        // Ends the job: a rank returning alone would leave the others in the collectives below.
+        SMESH_ERROR("promote: local element count exceeds idx_t\n");
     }
 
     large_idx_t *edge_keys = (large_idx_t *)SMESH_ALLOC((size_t)std::max<ptrdiff_t>(n_edge_inc, 1) * 4 * sizeof(large_idx_t));
@@ -877,8 +873,8 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
     const ptrdiff_t n_aura   = n_bkt[3];
     const ptrdiff_t n_local  = off[4];
     if (n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max()) {
-        fprintf(stderr, "promote: local node count exceeds idx_t\n");
-        return nullptr;
+        // Ends the job: a rank returning alone would leave the others in the collectives below.
+        SMESH_ERROR("promote: local node count exceeds idx_t\n");
     }
 
     auto         node_mapping = create_host_buffer<large_idx_t>((size_t)n_local);

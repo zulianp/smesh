@@ -757,7 +757,8 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
     auto node_offsets    = create_host_buffer<ptrdiff_t>((size_t)size + 1);
     node_ownership_ranges(comm->get(), n_owned, node_offsets->data());
     SMESH_ASSERT(node_offsets->data()[size] == n_ss_global);
-    if (n_ghosts + n_aura > 0) {
+    // Every rank, with ghosts or aura or not: the renumbering is collective.
+    {
         const ptrdiff_t n_id         = rank_split(n_ss_global, size, rank);
         idx_t          *global2owned = (idx_t *)SMESH_CALLOC((size_t)n_id, sizeof(idx_t));
         if (prepare_node_renumbering(comm->get(), n_ss_global, node_offsets->data()[rank], n_owned, nmap, global2owned) !=
