@@ -16,15 +16,17 @@ namespace {
 std::atomic<bool> freed_in_use{false};
 std::atomic<bool> in_use{false};
 
+// holds is atomic: the user thread reads it in a loop that a release could write it under (and a
+// loop of plain reads only, having no side effect, may be assumed to end).
 struct Payload {
-    bool holds{false};
+    std::atomic<bool> holds{false};
 
     Payload()                           = default;
     Payload(const Payload &)            = delete;
     Payload &operator=(const Payload &) = delete;
     Payload &operator=(Payload &&other) {
         if (holds && in_use.load()) freed_in_use = true;
-        holds       = other.holds;
+        holds       = other.holds.load();
         other.holds = false;
         return *this;
     }
