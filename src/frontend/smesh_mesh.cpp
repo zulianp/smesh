@@ -1353,6 +1353,66 @@ static void collect_subdirs(const Path &dir, std::vector<Path> *out) {
   });
 }
 
+// Rank 0's strings on every rank (in place).
+static void broadcast_strings(const Communicator &comm, std::vector<std::string> *strings) {
+  if (comm.size() <= 1) {
+    return;
+  }
+  std::string packed;
+  if (comm.rank() == 0) {
+    for (const auto &str : *strings) {
+      packed += str;
+      packed.push_back('\0');
+    }
+  }
+  i64 n = (i64)packed.size();
+  comm.broadcast(&n, 1, 0);
+  packed.resize((size_t)n);
+  if (n > 0) {
+    comm.broadcast((void *)packed.data(), (int)n, SMESH_CHAR, 0);
+  }
+  strings->clear();
+  for (size_t begin = 0; begin < packed.size();) {
+    const size_t end = packed.find('\0', begin);
+    strings->push_back(packed.substr(begin, end - begin));
+    begin = end + 1;
+  }
+}
+
+// The sets under `root` to read, as (name, folder) in order: a set's own folder, or a named group
+// of them. Rank 0 lists the folders and every rank takes its list: each listing for itself could
+// see the folder differently and read other sets, whose collective reads the others never enter.
+static std::vector<std::pair<std::string, Path>>
+list_set_folders(const Mesh &mesh, const Path &root, int (*is_set_folder)(const Path &)) {
+  std::vector<std::string> flat; // name, folder, name, folder, ...
+  if (mesh.comm()->rank() == 0 && root.is_dir()) {
+    std::vector<Path> children;
+    collect_subdirs(root, &children);
+    for (const Path &child : children) {
+      const std::string name = child.file_name();
+      if (is_set_folder(child)) {
+        flat.push_back(name);
+        flat.push_back(child.to_string());
+        continue;
+      }
+      std::vector<Path> members;
+      collect_subdirs(child, &members);
+      for (const Path &member : members) {
+        if (is_set_folder(member)) {
+          flat.push_back(name);
+          flat.push_back(member.to_string());
+        }
+      }
+    }
+  }
+  broadcast_strings(*mesh.comm(), &flat);
+  std::vector<std::pair<std::string, Path>> sets;
+  for (size_t i = 0; i + 1 < flat.size(); i += 2) {
+    sets.emplace_back(flat[i], Path(flat[i + 1]));
+  }
+  return sets;
+}
+
 static std::shared_ptr<Mesh> mesh_nonowning_alias(Mesh *mesh) {
   return std::shared_ptr<Mesh>(mesh, [](Mesh *) {});
 }
@@ -1389,34 +1449,12 @@ static int load_one_sideset(Mesh &mesh, const std::string &name,
 
 static int read_registered_sidesets(Mesh &mesh, const Path &path) {
   mesh.clear_sidesets();
-  const Path root = path / "sidesets";
-  if (!root.is_dir()) {
-    return SMESH_SUCCESS;
-  }
-
-  std::vector<Path> children;
-  collect_subdirs(root, &children);
-  for (size_t i = 0; i < children.size(); ++i) {
-    const Path &child = children[i];
-    const std::string name = child.file_name();
-    if (is_sideset_folder(child)) {
-      if (load_one_sideset(mesh, name, child) != SMESH_SUCCESS) {
-        mesh.clear_sidesets();
-        return SMESH_FAILURE;
-      }
-      continue;
-    }
-
-    std::vector<Path> members;
-    collect_subdirs(child, &members);
-    for (size_t j = 0; j < members.size(); ++j) {
-      if (!is_sideset_folder(members[j])) {
-        continue;
-      }
-      if (load_one_sideset(mesh, name, members[j]) != SMESH_SUCCESS) {
-        mesh.clear_sidesets();
-        return SMESH_FAILURE;
-      }
+  // Each set's outcome is shared: a rank whose read failed alone would leave while the others
+  // read the next set.
+  for (const auto &set : list_set_folders(mesh, path / "sidesets", &is_sideset_folder)) {
+    if (mesh.comm()->max(load_one_sideset(mesh, set.first, set.second)) != SMESH_SUCCESS) {
+      mesh.clear_sidesets();
+      return SMESH_FAILURE;
     }
   }
   return SMESH_SUCCESS;
@@ -1602,33 +1640,12 @@ static int load_one_nodeset(Mesh &mesh, const std::string &name,
 
 static int read_registered_edgesets(Mesh &mesh, const Path &path) {
   mesh.clear_edgesets();
-  const Path root = path / "edgesets";
-  if (!root.is_dir()) {
-    return SMESH_SUCCESS;
-  }
-
-  std::vector<Path> children;
-  collect_subdirs(root, &children);
-  for (size_t i = 0; i < children.size(); ++i) {
-    const Path &child = children[i];
-    const std::string name = child.file_name();
-    if (is_edgeset_folder(child)) {
-      if (load_one_edgeset(mesh, name, child) != SMESH_SUCCESS) {
-        mesh.clear_edgesets();
-        return SMESH_FAILURE;
-      }
-      continue;
-    }
-    std::vector<Path> members;
-    collect_subdirs(child, &members);
-    for (size_t j = 0; j < members.size(); ++j) {
-      if (!is_edgeset_folder(members[j])) {
-        continue;
-      }
-      if (load_one_edgeset(mesh, name, members[j]) != SMESH_SUCCESS) {
-        mesh.clear_edgesets();
-        return SMESH_FAILURE;
-      }
+  // Each set's outcome is shared: a rank whose read failed alone would leave while the others
+  // read the next set.
+  for (const auto &set : list_set_folders(mesh, path / "edgesets", &is_edgeset_folder)) {
+    if (mesh.comm()->max(load_one_edgeset(mesh, set.first, set.second)) != SMESH_SUCCESS) {
+      mesh.clear_edgesets();
+      return SMESH_FAILURE;
     }
   }
   return SMESH_SUCCESS;
@@ -1636,33 +1653,12 @@ static int read_registered_edgesets(Mesh &mesh, const Path &path) {
 
 static int read_registered_nodesets(Mesh &mesh, const Path &path) {
   mesh.clear_nodesets();
-  const Path root = path / "nodesets";
-  if (!root.is_dir()) {
-    return SMESH_SUCCESS;
-  }
-
-  std::vector<Path> children;
-  collect_subdirs(root, &children);
-  for (size_t i = 0; i < children.size(); ++i) {
-    const Path &child = children[i];
-    const std::string name = child.file_name();
-    if (is_nodeset_folder(child)) {
-      if (load_one_nodeset(mesh, name, child) != SMESH_SUCCESS) {
-        mesh.clear_nodesets();
-        return SMESH_FAILURE;
-      }
-      continue;
-    }
-    std::vector<Path> members;
-    collect_subdirs(child, &members);
-    for (size_t j = 0; j < members.size(); ++j) {
-      if (!is_nodeset_folder(members[j])) {
-        continue;
-      }
-      if (load_one_nodeset(mesh, name, members[j]) != SMESH_SUCCESS) {
-        mesh.clear_nodesets();
-        return SMESH_FAILURE;
-      }
+  // Each set's outcome is shared: a rank whose read failed alone would leave while the others
+  // read the next set.
+  for (const auto &set : list_set_folders(mesh, path / "nodesets", &is_nodeset_folder)) {
+    if (mesh.comm()->max(load_one_nodeset(mesh, set.first, set.second)) != SMESH_SUCCESS) {
+      mesh.clear_nodesets();
+      return SMESH_FAILURE;
     }
   }
   return SMESH_SUCCESS;
@@ -1931,6 +1927,41 @@ clone_nodeset(const Mesh &dst, const std::shared_ptr<Nodeset> &ns) {
 }
 
 // A folder without block metadata holds one block, "default".
+// read_blocks_meta on rank 0, its answer on every rank: each rank reading the file for itself
+// could pick another reader (multi-block or legacy) and enter other collectives.
+static bool read_blocks_meta_collective(const Communicator &comm, const Path &path,
+                                        std::vector<std::string> &block_names,
+                                        std::vector<enum ElemType> &element_types,
+                                        std::vector<enum GeomMap> &geom_maps) {
+  int has_blocks = 0;
+  if (comm.rank() == 0) {
+    has_blocks = read_blocks_meta(path, block_names, element_types, geom_maps) ? 1 : 0;
+  }
+  if (comm.size() <= 1) {
+    return has_blocks != 0;
+  }
+  comm.broadcast(&has_blocks, 1, 0);
+  broadcast_strings(comm, &block_names);
+  std::vector<int> codes;
+  if (comm.rank() == 0) {
+    for (size_t b = 0; b < block_names.size(); ++b) {
+      codes.push_back((int)element_types[b]);
+      codes.push_back((int)geom_maps[b]);
+    }
+  }
+  codes.resize(2 * block_names.size());
+  if (!codes.empty()) {
+    comm.broadcast(codes.data(), (int)codes.size(), 0);
+  }
+  element_types.resize(block_names.size());
+  geom_maps.resize(block_names.size());
+  for (size_t b = 0; b < block_names.size(); ++b) {
+    element_types[b] = (enum ElemType)codes[2 * b];
+    geom_maps[b] = (enum GeomMap)codes[2 * b + 1];
+  }
+  return has_blocks != 0;
+}
+
 static bool reads_legacy_block(const Path &path,
                                const std::vector<std::string> &requested) {
   for (const auto &r : requested) {
@@ -2083,7 +2114,7 @@ int Mesh::read(const Path &path, const std::vector<std::string> &block_names) {
     std::vector<enum ElemType> element_types;
     std::vector<enum GeomMap> geom_maps;
     const bool has_blocks =
-        read_blocks_meta(path, file_block_names, element_types, geom_maps);
+        read_blocks_meta_collective(*impl_->comm, path, file_block_names, element_types, geom_maps);
     if (!has_blocks && !reads_legacy_block(path, block_names)) {
       return SMESH_FAILURE;
     }
@@ -2180,7 +2211,7 @@ int Mesh::read(const Path &path, const std::vector<std::string> &block_names) {
     std::vector<enum ElemType> element_types;
     std::vector<enum GeomMap> geom_maps;
     const bool has_blocks =
-        read_blocks_meta(path, file_block_names, element_types, geom_maps);
+        read_blocks_meta_collective(*impl_->comm, path, file_block_names, element_types, geom_maps);
     if (!has_blocks && !reads_legacy_block(path, block_names)) {
       return SMESH_FAILURE;
     }
@@ -2489,7 +2520,23 @@ int Mesh::write(const Path &path,
   const std::string idx_suffix = compression::compressed_suffix(&opts.connectivity);
   const std::string geom_suffix = compression::compressed_suffix(&opts.coordinates);
 
-  create_directory(path);
+  // The folder and its parents, made once (rank 0) and the outcome shared: a rank that failed
+  // alone would leave while the others wait for it in the collective writes.
+  {
+    int dir_err = SMESH_SUCCESS;
+    if (impl_->comm->rank() == 0) {
+      dir_err = create_directories(path);
+      if (dir_err != SMESH_SUCCESS) {
+        fprintf(stderr, "Mesh::write: cannot create the folder %s\n", path.c_str());
+      }
+    }
+    if (impl_->comm->size() > 1) {
+      impl_->comm->broadcast(&dir_err, 1, 0);
+    }
+    if (dir_err != SMESH_SUCCESS) {
+      return SMESH_FAILURE;
+    }
+  }
 
   if (impl_->comm->size() == 1) {
     if (impl_->node_mapping) {
@@ -2595,6 +2642,7 @@ int Mesh::write(const Path &path,
           comm, path, this->spatial_dimension(), dist->n_nodes_global(),
           dist->n_nodes_owned(), node_mapping, impl_->points->data(), &xyz_opts,
           n_bound, bound_ptr);
+      err = impl_->comm->max(err);
       if (err == SMESH_SUCCESS) {
         err = write_distributed_block_connectivity(
             comm, path, dist->n_elements_global(), dist->n_elements_owned(),
@@ -2609,33 +2657,34 @@ int Mesh::write(const Path &path,
             TypeToString<geom_t>::value(), impl_->blocks[0]->geom_map(),
             idx_suffix, geom_suffix);
       }
-      impl_->comm->barrier();
+      // Rank 0's metadata, or any rank's arrays: every rank goes on to the sets, or none.
+      err = impl_->comm->max(err);
       return write_topology_then_sidesets(*this, path, err, sets_opts);
     }
 
     const size_t n_blocks = impl_->blocks.size();
+    // Made by rank 0, its outcome shared, as above.
+    int dir_err = SMESH_SUCCESS;
     if (impl_->comm->rank() == 0) {
-      if (create_directory(path / "blocks") != SMESH_SUCCESS) {
-        return SMESH_FAILURE;
-      }
-      for (size_t b = 0; b < n_blocks; ++b) {
-        if (!impl_->blocks[b]) {
-          return SMESH_FAILURE;
-        }
-        if (create_directory(path / "blocks" / impl_->blocks[b]->name()) !=
-            SMESH_SUCCESS) {
-          return SMESH_FAILURE;
+      dir_err = create_directory(path / "blocks");
+      for (size_t b = 0; dir_err == SMESH_SUCCESS && b < n_blocks; ++b) {
+        if (!impl_->blocks[b] ||
+            create_directory(path / "blocks" / impl_->blocks[b]->name()) != SMESH_SUCCESS) {
+          dir_err = SMESH_FAILURE;
         }
       }
     }
-    impl_->comm->barrier();
+    impl_->comm->broadcast(&dir_err, 1, 0);
+    if (dir_err != SMESH_SUCCESS) {
+      return SMESH_FAILURE;
+    }
 
     int err = write_distributed_mesh_coordinates(
         comm, path, this->spatial_dimension(), dist->n_nodes_global(),
         dist->n_nodes_owned(), node_mapping, impl_->points->data(), &xyz_opts,
         n_bound, bound_ptr);
-    if (err != SMESH_SUCCESS) {
-      return err;
+    if (impl_->comm->max(err) != SMESH_SUCCESS) {
+      return SMESH_FAILURE;
     }
 
     std::vector<ptrdiff_t> n_owned_local(n_blocks);
@@ -2677,7 +2726,7 @@ int Mesh::write(const Path &path,
           node_mapping, &opts.connectivity);
     }
 
-    if (err != SMESH_SUCCESS) {
+    if (impl_->comm->max(err) != SMESH_SUCCESS) {
       return SMESH_FAILURE;
     }
 
@@ -2688,7 +2737,7 @@ int Mesh::write(const Path &path,
           TypeToString<idx_t>::value(), TypeToString<geom_t>::value(),
           geom_maps, idx_suffix, geom_suffix);
     }
-    impl_->comm->barrier();
+    err = impl_->comm->max(err);
 
     return write_topology_then_sidesets(
         *this, path, err == SMESH_SUCCESS ? SMESH_SUCCESS : SMESH_FAILURE,
@@ -7591,12 +7640,21 @@ std::shared_ptr<Sideset> skin_sideset(const std::shared_ptr<Mesh> &mesh) {
   SMESH_TRACE_SCOPE("skin_sideset");
   if (mesh->n_blocks() != 1) {
     auto skins = skin_sidesets(mesh);
+    // Whether a block has skin anywhere, the same on every rank: from local sizes a rank with
+    // none would take the collective branch below while its peers took another.
+    std::vector<int> nonempty(skins.size(), 0);
+    for (size_t b = 0; b < skins.size(); ++b) {
+      nonempty[b] = skins[b] && skins[b]->size() > 0;
+    }
+    if (!nonempty.empty()) {
+      mesh->comm()->max(nonempty.data(), (int)nonempty.size(), SMESH_INT32);
+    }
     std::shared_ptr<Sideset> kept;
     int n_nonempty = 0;
-    for (const auto &ss : skins) {
-      if (ss && ss->size() > 0) {
+    for (size_t b = 0; b < skins.size(); ++b) {
+      if (nonempty[b]) {
         ++n_nonempty;
-        kept = ss;
+        kept = skins[b];
       }
     }
     if (n_nonempty <= 1) {
@@ -7670,6 +7728,13 @@ skin_sideset_for_block(const std::shared_ptr<Mesh> &mesh,
   }
 
   const enum ElemType et = block->element_type();
+  // Before branching on this rank's elements: a block's type is the same on every rank, so all
+  // return here together, rather than the ranks holding some returning while those holding none
+  // enter the collective filter.
+  if (!is_semistructured_type(et) && !LocalSideTable::supported(et)) {
+    LocalSideTable::report_unsupported("skin_sideset", et);
+    return nullptr;
+  }
   if (block->n_elements() == 0) {
 #ifdef SMESH_ENABLE_MPI
     // The filter below is collective: a rank holding none of the block takes part with no
@@ -7685,10 +7750,6 @@ skin_sideset_for_block(const std::shared_ptr<Mesh> &mesh,
     return std::make_shared<Sideset>(
         mesh->comm(), empty_parent, empty_lfi, block_id,
         mesh->comm()->size() > 1 ? block->element_mapping() : nullptr);
-  }
-  if (!is_semistructured_type(et) && !LocalSideTable::supported(et)) {
-    LocalSideTable::report_unsupported("skin_sideset", et);
-    return nullptr;
   }
 
   ptrdiff_t n_surf_elements = 0;

@@ -63,6 +63,29 @@ int create_directory(const std::string_view &path) {
 #endif
 }
 
+int create_directories(const Path &path) {
+#ifdef _WIN32
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::create_directories(path.to_string(), ec);
+  return fs::is_directory(path.to_string(), ec) ? SMESH_SUCCESS : SMESH_FAILURE;
+#else
+  const std::string p = path.to_string();
+  for (size_t i = 1; i <= p.size(); ++i) {
+    if (i < p.size() && p[i] != '/') continue;
+    const std::string prefix = p.substr(0, i);
+    struct stat st = {};
+    if (stat(prefix.c_str(), &st) == 0) continue;
+    if (mkdir(prefix.c_str(), 0700) != 0) {
+      // Made meanwhile (another process) is fine; anything else is not.
+      if (stat(prefix.c_str(), &st) != 0) return SMESH_FAILURE;
+    }
+  }
+  struct stat st = {};
+  return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode) ? SMESH_SUCCESS : SMESH_FAILURE;
+#endif
+}
+
 size_t file_size(const Path &path) {
 #ifdef _WIN32
   namespace fs = std::filesystem;

@@ -310,11 +310,16 @@ static int write_xdmf_surface_part(const Mesh                &mesh,
     }
 
     auto soa = create_host_buffer<idx_t>(nnxs, n_local);
+    // Only the ranks holding sides extract them; whether any failed is shared before the
+    // collective write, so no rank leaves while the others write.
+    int extracted = SMESH_SUCCESS;
     if (n_local > 0) {
-        if (extract_surface_from_sideset(vol_et, elems, n_local, parent, lfi, soa->data()) !=
-            SMESH_SUCCESS) {
-            return SMESH_FAILURE;
-        }
+        extracted = extract_surface_from_sideset(vol_et, elems, n_local, parent, lfi, soa->data());
+    }
+    if (comm->max(extracted) != SMESH_SUCCESS) {
+        return SMESH_FAILURE;
+    }
+    if (n_local > 0) {
         if (comm->size() > 1 && mesh.distributed() && mesh.distributed()->node_mapping()) {
             const large_idx_t *const map   = mesh.distributed()->node_mapping()->data();
             const ptrdiff_t          n_map = mesh.n_nodes();
@@ -355,8 +360,8 @@ static int write_xdmf_surface_part(const Mesh                &mesh,
     {
         err = mesh_write_soa_to_aos(aos_path, nnxs, n_local, soa->data());
     }
-    if (err != SMESH_SUCCESS) {
-        return err;
+    if (comm->max(err) != SMESH_SUCCESS) {
+        return SMESH_FAILURE;
     }
     if (comm->rank() == 0) {
         XdmfSurfGrid g;
@@ -422,8 +427,8 @@ static int write_xdmf_soa_grid(const Mesh                &mesh,
     {
         err = mesh_write_soa_to_aos(aos_path, nnxs, n_local, soa);
     }
-    if (err != SMESH_SUCCESS) {
-        return err;
+    if (comm->max(err) != SMESH_SUCCESS) {
+        return SMESH_FAILURE;
     }
     if (comm->rank() == 0) {
         XdmfSurfGrid g;
@@ -503,16 +508,19 @@ static int write_xdmf_edgeset_grids(const Mesh                &mesh,
             const std::string rel = leaf + "/edge." + std::string(TypeToString<idx_t>::value());
             const ptrdiff_t   n   = es->size();
             auto              soa = create_host_buffer<idx_t>(nne, n);
+            int               extracted = SMESH_SUCCESS;
             if (n > 0) {
-                if (extract_edges_from_edgeset(et,
-                                               block->elements()->data(),
-                                               n,
-                                               es->parent()->data(),
-                                               es->lei()->data(),
-                                               soa->data()) != SMESH_SUCCESS) {
-                    err = SMESH_FAILURE;
-                    break;
-                }
+                extracted = extract_edges_from_edgeset(et,
+                                                       block->elements()->data(),
+                                                       n,
+                                                       es->parent()->data(),
+                                                       es->lei()->data(),
+                                                       soa->data());
+            }
+            // Shared before the collective write: only ranks holding edges extract them.
+            if (mesh.comm()->max(extracted) != SMESH_SUCCESS) {
+                err = SMESH_FAILURE;
+                break;
             }
             err = write_xdmf_soa_grid(mesh, root, grid, rel, soa->data(), n, nne, topo, surfs);
         }
@@ -639,14 +647,12 @@ static int write_xdmf_sideset_surfaces(const Mesh                &mesh,
                             const ptrdiff_t      n_part,
                             const std::string   &stem,
                             const std::string   &gname) -> int {
-                enum ElemType face_st = INVALID;
-                if (n_part > 0) {
-                    face_st = shell_type(side_type(et, l_use[0]));
-                } else if (elem_sides_homogeneous(et)) {
-                    face_st = shell_type(side_type(et));
-                } else {
-                    face_st = (stem.find("tri") != std::string::npos) ? TRISHELL3 : QUADSHELL4;
-                }
+                // From the element type and the part alone, alike on every rank (a rank without
+                // sides has none to look at): the face type decides whether to write the part.
+                const enum ElemType face_st =
+                        elem_sides_homogeneous(et)
+                                ? shell_type(side_type(et))
+                                : ((stem.find("tri") != std::string::npos) ? TRISHELL3 : QUADSHELL4);
                 const char *topo = xdmf_topology_type(face_st);
                 if (!topo) {
                     return SMESH_SUCCESS;
@@ -782,19 +788,18 @@ int Mesh::write_with_xdmf(const Path &path) const {
     }
 
     std::vector<XdmfSurfGrid> surfs;
-    err = write_xdmf_sideset_surfaces(*this, path, &surfs);
+    // Each stage's outcome is reduced on every rank, failed or not: a broadcast posted only by
+    // the ranks that failed has no partner on the others.
+    err = comm->max(write_xdmf_sideset_surfaces(*this, path, &surfs));
     if (err != SMESH_SUCCESS) {
-        comm->broadcast(&err, 1, 0);
         return err;
     }
-    err = write_xdmf_edgeset_grids(*this, path, &surfs);
+    err = comm->max(write_xdmf_edgeset_grids(*this, path, &surfs));
     if (err != SMESH_SUCCESS) {
-        comm->broadcast(&err, 1, 0);
         return err;
     }
-    err = write_xdmf_nodeset_grids(*this, path, &surfs);
+    err = comm->max(write_xdmf_nodeset_grids(*this, path, &surfs));
     if (err != SMESH_SUCCESS) {
-        comm->broadcast(&err, 1, 0);
         return err;
     }
     if (comm->rank() == 0) {
