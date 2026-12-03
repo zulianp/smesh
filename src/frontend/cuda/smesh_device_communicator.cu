@@ -16,6 +16,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <thread>
@@ -38,7 +39,6 @@ public:
   // the first in a process takes about 3 s on Alps, which the caller's set-up then hides. It ends
   // with the ranks connected for reductions (a first reduction, by every rank of the node).
   std::thread init;
-  ncclResult_t init_result{ncclSuccess};
   double init_seconds{0};
   int rank{0};
   int size{1};
@@ -62,9 +62,6 @@ ncclComm_t ready(DeviceCommunicator::Impl &impl) {
   if (impl.init.joinable()) {
     SMESH_TRACE_SCOPE("DeviceCommunicator::ready");
     impl.init.join();
-    if (impl.init_result != ncclSuccess) {
-      SMESH_ERROR("DeviceCommunicator set-up: %s\n", ncclGetErrorString(impl.init_result));
-    }
 #ifdef SMESH_ENABLE_TRACE
     Tracer::instance().record_event("DeviceCommunicator::init", impl.init_seconds);
 #endif
@@ -72,27 +69,28 @@ ncclComm_t ready(DeviceCommunicator::Impl &impl) {
   return impl.comm;
 }
 
-// NCCL connects the ranks at the first reduction (up to 0.5 s on Alps). Made on the set-up thread,
-// by every rank of the node, which all enter enable_device: made at a rank's first use instead,
-// it would wait for ranks that never use the communicator (a gather with no peers on the node).
-// On a stream of its own, not synchronising with the caller's work meanwhile.
-ncclResult_t connect(const ncclComm_t comm) {
-  cudaStream_t stream = nullptr;
-  double *warm = nullptr;
-  if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
-    return ncclUnhandledCudaError;
-  }
-  ncclResult_t r = ncclSuccess;
-  if (cudaMallocAsync(&warm, sizeof(double), stream) != cudaSuccess ||
-      cudaMemsetAsync(warm, 0, sizeof(double), stream) != cudaSuccess) {
-    r = ncclUnhandledCudaError;
-  } else {
-    r = ncclAllReduce(warm, warm, 1, ncclFloat64, ncclSum, comm, stream);
-  }
-  if (warm && cudaFreeAsync(warm, stream) != cudaSuccess) r = ncclUnhandledCudaError;
-  if (cudaStreamSynchronize(stream) != cudaSuccess) r = ncclUnhandledCudaError;
-  cudaStreamDestroy(stream);
-  return r;
+// A failure on the set-up thread ends the job there: a rank that never uses the communicator
+// never joins the thread, and its node peers would wait in NCCL's set-up for it forever.
+[[noreturn]] void set_up_failed(const char *what, const char *why) {
+  fprintf(stderr, "DeviceCommunicator set-up: %s: %s\n", what, why);
+  fflush(stderr);
+  abort_job();
+}
+
+// Test hook, for device_communicator_failure_probe: SMESH_DEVICE_COMMUNICATOR_FAIL="<rank>:<stage>"
+// makes that stage of the set-up fail on that rank of the communicator; stage is alloc (on the
+// calling thread), init (ncclCommInitRank) or connect (the first reduction), both on the set-up
+// thread. 0 when unset or another rank.
+int forced_failure(const int comm_rank) {
+  const char *const v = std::getenv("SMESH_DEVICE_COMMUNICATOR_FAIL");
+  if (!v) return 0;
+  int rank = -1;
+  char stage[16] = {0};
+  if (std::sscanf(v, "%d:%15s", &rank, stage) != 2 || rank != comm_rank) return 0;
+  if (!std::strcmp(stage, "alloc")) return 1;
+  if (!std::strcmp(stage, "init")) return 2;
+  if (!std::strcmp(stage, "connect")) return 3;
+  return 0;
 }
 } // namespace
 
@@ -277,18 +275,41 @@ void Communicator::enable_device() const {
   MPI_Comm_free(&node);
   int device = 0;
   SMESH_CUDA_CHECK(cudaGetDevice(&device));
+  const int fail = forced_failure(comm_rank);
+  // NCCL connects the ranks at the first reduction (up to 0.5 s on Alps), made on the set-up
+  // thread by every rank of the node, which all enter here: made at a rank's first use instead,
+  // it would wait for ranks that never use the communicator (a gather with no peers on the node).
+  // Its stream and buffer are made here, where a failure ends the job by SMESH_ERROR; the thread
+  // makes only NCCL's calls. A stream of its own does not synchronise with the caller's work.
+  if (fail == 1) {
+    SMESH_ERROR("DeviceCommunicator set-up: forced failure of the allocation "
+                "(SMESH_DEVICE_COMMUNICATOR_FAIL)\n");
+  }
+  cudaStream_t stream = nullptr;
+  double *warm = nullptr;
+  SMESH_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  SMESH_CUDA_CHECK(cudaMalloc(&warm, sizeof(double)));
+  SMESH_CUDA_CHECK(cudaMemsetAsync(warm, 0, sizeof(double), stream));
   DeviceCommunicator::Impl *const p = &impl;
   // The thread inherits this one's CPUs, under OpenMP's binding a single core, which the two
   // would share: the caller's set-up then took the 3 s longer (mesh input 1.0 -> 4.3 s, FF200 on 4
   // GPUs). It runs next to the GPU instead.
   cpu_set_t cpus;
   const bool near = cpus_near(device, &cpus);
-  impl.init = std::thread([p, id, device, near, cpus]() {
+  impl.init = std::thread([p, id, device, near, cpus, stream, warm, fail]() {
     const double start = time_seconds();
     if (near) pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
-    cudaSetDevice(device);
-    p->init_result = ncclCommInitRank(&p->comm, p->size, id, p->rank);
-    if (p->init_result == ncclSuccess) p->init_result = connect(p->comm);
+    if (cudaSetDevice(device) != cudaSuccess) set_up_failed("cudaSetDevice", "failed");
+    if (fail == 2) set_up_failed("ncclCommInitRank", "forced (SMESH_DEVICE_COMMUNICATOR_FAIL)");
+    ncclResult_t r = ncclCommInitRank(&p->comm, p->size, id, p->rank);
+    if (r != ncclSuccess) set_up_failed("ncclCommInitRank", ncclGetErrorString(r));
+    if (fail == 3) set_up_failed("ncclAllReduce", "forced (SMESH_DEVICE_COMMUNICATOR_FAIL)");
+    r = ncclAllReduce(warm, warm, 1, ncclFloat64, ncclSum, p->comm, stream);
+    if (r != ncclSuccess) set_up_failed("ncclAllReduce", ncclGetErrorString(r));
+    cudaError_t c = cudaStreamSynchronize(stream);
+    if (c == cudaSuccess) c = cudaFree(warm);
+    if (c == cudaSuccess) c = cudaStreamDestroy(stream);
+    if (c != cudaSuccess) set_up_failed("the first reduction", cudaGetErrorString(c));
     p->init_seconds = time_seconds() - start;
   });
 
