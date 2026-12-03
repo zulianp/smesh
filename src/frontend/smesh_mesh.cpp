@@ -1417,15 +1417,41 @@ static std::shared_ptr<Mesh> mesh_nonowning_alias(Mesh *mesh) {
   return std::shared_ptr<Mesh>(mesh, [](Mesh *) {});
 }
 
+// Whether the set in `folder` belongs to a block this mesh read, and that block: rank 0 parses the
+// set's meta file and every rank takes its answer. Parsed on every rank, a stale cache or a
+// partly written file on one rank sends it past a set its peers read collectively.
+// SMESH_FAILURE (on every rank) if rank 0 cannot parse it.
+static int set_block_collective(const Mesh &mesh, const Path &folder,
+                                int (*block_id_in_folder)(const Path &, block_idx_t,
+                                                          block_idx_t *),
+                                bool *keep, block_idx_t *block) {
+  i64 answer[2] = {-1, 0}; // -1: failed, 0: skipped, 1: kept; the block
+  if (mesh.comm()->rank() == 0) {
+    block_idx_t file_block = 0;
+    if (block_id_in_folder(folder, 0, &file_block) == SMESH_SUCCESS) {
+      block_idx_t b = 0;
+      answer[0] = mesh.block_from_file_index(file_block, &b) ? 1 : 0;
+      answer[1] = b;
+    }
+  }
+  if (mesh.comm()->size() > 1) {
+    mesh.comm()->broadcast(answer, 2, 0);
+  }
+  *keep = answer[0] == 1;
+  *block = static_cast<block_idx_t>(answer[1]);
+  return answer[0] < 0 ? SMESH_FAILURE : SMESH_SUCCESS;
+}
+
 static int load_one_sideset(Mesh &mesh, const std::string &name,
                             const Path &folder) {
   // A set of a block a selective read skipped is not part of this mesh.
-  block_idx_t file_block = 0;
+  bool keep = false;
   block_idx_t block = 0;
-  if (Sideset::block_id_in_folder(folder, 0, &file_block) != SMESH_SUCCESS) {
+  if (set_block_collective(mesh, folder, &Sideset::block_id_in_folder, &keep, &block) !=
+      SMESH_SUCCESS) {
     return SMESH_FAILURE;
   }
-  if (!mesh.block_from_file_index(file_block, &block)) {
+  if (!keep) {
     return SMESH_SUCCESS;
   }
 
@@ -1563,12 +1589,13 @@ static int is_nodeset_folder(const Path &folder) {
 static int load_one_edgeset(Mesh &mesh, const std::string &name,
                             const Path &folder) {
   // A set of a block a selective read skipped is not part of this mesh.
-  block_idx_t file_block = 0;
+  bool keep = false;
   block_idx_t block = 0;
-  if (Edgeset::block_id_in_folder(folder, 0, &file_block) != SMESH_SUCCESS) {
+  if (set_block_collective(mesh, folder, &Edgeset::block_id_in_folder, &keep, &block) !=
+      SMESH_SUCCESS) {
     return SMESH_FAILURE;
   }
-  if (!mesh.block_from_file_index(file_block, &block)) {
+  if (!keep) {
     return SMESH_SUCCESS;
   }
 
