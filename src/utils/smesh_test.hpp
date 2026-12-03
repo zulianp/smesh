@@ -24,6 +24,24 @@
 #define SMESH_TEST_FAILURE 1
 #define SMESH_TEST_SKIPPED 2
 
+// A failed check on one rank of several ends the job: returning would let that rank leave while
+// its peers wait for it in a collective, and the failure would show as a hang or a timeout. Serial
+// runs (no MPI, MPI not running, or one rank) return the failure as before.
+static inline void smesh_test_abort_if_parallel() {
+#ifdef SMESH_ENABLE_MPI
+    int initialized = 0, finalized = 0, size = 1;
+    MPI_Initialized(&initialized);
+    MPI_Finalized(&finalized);
+    if (!initialized || finalized) return;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size > 1) {
+        fflush(stdout);
+        fflush(stderr);
+        MPI_Abort(MPI_COMM_WORLD, SMESH_TEST_FAILURE);
+    }
+#endif
+}
+
 static inline void smesh_print_test_info() {
     int size = 1, rank = 0;
 
@@ -104,6 +122,7 @@ static inline int smesh_test_should_run(const int argc, char **argv, const char 
 static inline int smesh_test_assert(const int expr, const char *expr_string, const char *file, const int line) {
     if (!expr) {
         fprintf(stderr, "\nAssertion failure: %s\nAt %s:%d\n\n", expr_string, file, line);
+        smesh_test_abort_if_parallel();
         assert(0);
         return SMESH_TEST_FAILURE;
     }
@@ -114,6 +133,7 @@ static inline int smesh_test_assert(const int expr, const char *expr_string, con
 static inline int smesh_test_assert_approxeq(double a, double b, double tol, const char *file, const int line) {
     if (fabs(a - b) > tol) {
         fprintf(stderr, "\nAssertion failure: %g != %g (diff %g > %g) \nAt %s:%d\n\n", a, b, fabs(a - b), tol, file, line);
+        smesh_test_abort_if_parallel();
         assert(0);
         return SMESH_TEST_FAILURE;
     }
@@ -163,13 +183,17 @@ static inline int smesh_assert_array_approx_eq(const ptrdiff_t i,
                 nfails++;                                                                                                     \
             }                                                                                                                 \
         }                                                                                                                     \
-        if (nfails) return SMESH_TEST_FAILURE;                                                                                \
+        if (nfails) {                                                                                                         \
+            smesh_test_abort_if_parallel();                                                                                   \
+            return SMESH_TEST_FAILURE;                                                                                        \
+        }                                                                                                                     \
     } while (0)
 
 template <typename T>
 int smesh_test_assert_equal(T a, T b, const char *file, const int line) {
     if (a != b) {
         std::cerr << "\nAssertion failure: " << a << "!= " << b << "  \nAt" << file << ":" << line << "\n";
+        smesh_test_abort_if_parallel();
         assert(0);
         return SMESH_TEST_FAILURE;
     }
