@@ -35,7 +35,8 @@ class DeviceCommunicator::Impl {
 public:
   ncclComm_t comm{nullptr};
   // NCCL's set-up, on a thread of its own from Communicator::enable_device() to the first use (ready()):
-  // the first in a process takes about 3 s on Alps, which the caller's set-up then hides.
+  // the first in a process takes about 3 s on Alps, which the caller's set-up then hides. It ends
+  // with the ranks connected for reductions (a first reduction, by every rank of the node).
   std::thread init;
   ncclResult_t init_result{ncclSuccess};
   double init_seconds{0};
@@ -55,28 +56,43 @@ DeviceCommunicator::~DeviceCommunicator() {
 }
 
 namespace {
-// The communicator once its set-up has ended, connected for reductions: NCCL connects the ranks
-// at the first one (up to 0.5 s on Alps), here rather than in the first solve. Traced: the wait
+// The communicator once its set-up has ended, connected for reductions. Traced: the wait
 // (DeviceCommunicator::ready) and the set-up's own time (DeviceCommunicator::init).
 ncclComm_t ready(DeviceCommunicator::Impl &impl) {
   if (impl.init.joinable()) {
     SMESH_TRACE_SCOPE("DeviceCommunicator::ready");
     impl.init.join();
     if (impl.init_result != ncclSuccess) {
-      SMESH_ERROR("ncclCommInitRank: %s\n", ncclGetErrorString(impl.init_result));
+      SMESH_ERROR("DeviceCommunicator set-up: %s\n", ncclGetErrorString(impl.init_result));
     }
 #ifdef SMESH_ENABLE_TRACE
     Tracer::instance().record_event("DeviceCommunicator::init", impl.init_seconds);
 #endif
-    double *warm = nullptr;
-    SMESH_CUDA_CHECK(cudaMalloc(&warm, sizeof(double)));
-    SMESH_CUDA_CHECK(cudaMemset(warm, 0, sizeof(double)));
-    const ncclResult_t r = ncclAllReduce(warm, warm, 1, ncclFloat64, ncclSum, impl.comm, 0);
-    if (r != ncclSuccess) SMESH_ERROR("ncclAllReduce: %s\n", ncclGetErrorString(r));
-    SMESH_CUDA_CHECK(cudaStreamSynchronize(0));
-    SMESH_CUDA_CHECK(cudaFree(warm));
   }
   return impl.comm;
+}
+
+// NCCL connects the ranks at the first reduction (up to 0.5 s on Alps). Made on the set-up thread,
+// by every rank of the node, which all enter enable_device: made at a rank's first use instead,
+// it would wait for ranks that never use the communicator (a gather with no peers on the node).
+// On a stream of its own, not synchronising with the caller's work meanwhile.
+ncclResult_t connect(const ncclComm_t comm) {
+  cudaStream_t stream = nullptr;
+  double *warm = nullptr;
+  if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+    return ncclUnhandledCudaError;
+  }
+  ncclResult_t r = ncclSuccess;
+  if (cudaMallocAsync(&warm, sizeof(double), stream) != cudaSuccess ||
+      cudaMemsetAsync(warm, 0, sizeof(double), stream) != cudaSuccess) {
+    r = ncclUnhandledCudaError;
+  } else {
+    r = ncclAllReduce(warm, warm, 1, ncclFloat64, ncclSum, comm, stream);
+  }
+  if (warm && cudaFreeAsync(warm, stream) != cudaSuccess) r = ncclUnhandledCudaError;
+  if (cudaStreamSynchronize(stream) != cudaSuccess) r = ncclUnhandledCudaError;
+  cudaStreamDestroy(stream);
+  return r;
 }
 } // namespace
 
@@ -147,6 +163,16 @@ bool cpus_near(const int device, cpu_set_t *const cpus) {
 std::map<MPI_Comm, std::shared_ptr<DeviceCommunicator>> &registry() {
   static std::map<MPI_Comm, std::shared_ptr<DeviceCommunicator>> communicators;
   return communicators;
+}
+
+// The registry is keyed by the MPI handle, which MPI reuses once the communicator is freed: an
+// attribute on the communicator takes its entry out when it is freed, so a later communicator
+// with the same handle does not find this one's NCCL communicator.
+int registry_keyval = MPI_KEYVAL_INVALID;
+
+int unregister_on_free(MPI_Comm comm, int, void *, void *) {
+  registry().erase(comm);
+  return MPI_SUCCESS;
 }
 } // namespace
 
@@ -262,13 +288,27 @@ void Communicator::enable_device() const {
     if (near) pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
     cudaSetDevice(device);
     p->init_result = ncclCommInitRank(&p->comm, p->size, id, p->rank);
+    if (p->init_result == ncclSuccess) p->init_result = connect(p->comm);
     p->init_seconds = time_seconds() - start;
   });
 
+  if (registry_keyval == MPI_KEYVAL_INVALID) {
+    MPI_Comm_create_keyval(MPI_COMM_NULL_COPY_FN, unregister_on_free, &registry_keyval, nullptr);
+  }
+  MPI_Comm_set_attr(comm, registry_keyval, nullptr);
   communicators[comm] = ret;
 }
 
-void release_device_communicators() { registry().clear(); }
+void release_device_communicators() {
+  registry().clear();
+  int initialized = 0, finalized = 0;
+  MPI_Initialized(&initialized);
+  MPI_Finalized(&finalized);
+  if (registry_keyval != MPI_KEYVAL_INVALID && initialized && !finalized) {
+    // The attributes still set call unregister_on_free when their communicators go: a no-op then.
+    MPI_Comm_free_keyval(&registry_keyval);
+  }
+}
 
 } // namespace smesh
 
