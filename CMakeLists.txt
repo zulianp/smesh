@@ -367,14 +367,30 @@ if(SMESH_ENABLE_TESTING)
         if(SMESH_ENABLE_MPI AND _test_target MATCHES "_mpi_test$")
             # Run once per rank count (SMESH_MPI_TEST_NPROCS), e.g. smz_roundtrip_mpi_test_np3.
             foreach(_np IN LISTS SMESH_MPI_TEST_NPROCS)
+                if(_test_target STREQUAL "exchange_pending_gather_mpi_test")
+                    # Death tests: a gather left pending must abort with its message, never hang.
+                    set(_command ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${_np} ${MPIEXEC_PREFLAGS}
+                                 $<TARGET_FILE:${_test_target}> ${MPIEXEC_POSTFLAGS})
+                    list(JOIN _command "|" _command)
+                    foreach(_case destroy finalize)
+                        if(_case STREQUAL "destroy")
+                            set(_expect "destroyed before gather_wait with a gather pending")
+                        else()
+                            set(_expect "still alive at MPI_Finalize with a gather pending")
+                        endif()
+                        add_test(NAME "${_test_target}_${_case}_np${_np}"
+                            COMMAND ${CMAKE_COMMAND} "-DSMESH_COMMAND=${_command}|${_case}"
+                                    "-DSMESH_EXPECT=${_expect}" -DSMESH_TIMEOUT=60
+                                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/smesh_expect_abort.cmake)
+                        set_tests_properties("${_test_target}_${_case}_np${_np}" PROPERTIES
+                            LABELS "mpi" PROCESSORS ${_np} TIMEOUT 120)
+                    endforeach()
+                    continue()
+                endif()
                 add_test(NAME "${_test_target}_np${_np}"
                     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${_np} ${MPIEXEC_PREFLAGS}
                             $<TARGET_FILE:${_test_target}> ${MPIEXEC_POSTFLAGS})
                 set_tests_properties("${_test_target}_np${_np}" PROPERTIES LABELS "mpi" PROCESSORS ${_np})
-                if(_test_target STREQUAL "exchange_give_up_mpi_test")
-                    # A gather given up must not wait on peers: a hang is a failure.
-                    set_tests_properties("${_test_target}_np${_np}" PROPERTIES TIMEOUT 120)
-                endif()
                 if(_test_target STREQUAL "mpi_handles_freed_mpi_test")
                     # 77: the interposition saw none of smesh's MPI calls, so it can prove nothing.
                     set_tests_properties("${_test_target}_np${_np}" PROPERTIES SKIP_RETURN_CODE 77)

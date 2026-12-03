@@ -1,9 +1,10 @@
-// A gather given up never waits on its peers (ctest *_np1.._np4, each under a timeout).
+// A gather left pending is a usage error that aborts, and never hangs (a death test: ctest
+// exchange_pending_gather_mpi_test_<case>_np1.._np4 run it through cmake/smesh_expect_abort.cmake,
+// which requires a nonzero exit, the message, and termination within a timeout).
 //
-// (b) Rank 0 posts a gather no peer matches, then destroys the exchange.
-// (a) Rank 0 posts a gather no peer matches, and the exchange outlives MPI_Finalize.
+// destroy:  rank 0 posts a gather no peer matches, then destroys the exchange.
+// finalize: rank 0 posts a gather no peer matches, and the exchange is alive at MPI_Finalize.
 // Their messages, 8 MiB, take MPI's rendezvous path, where a send completes only once matched.
-// Neither may hang, here or in MPI_Finalize.
 
 #include "smesh_communicator.hpp"
 #include "smesh_context.hpp"
@@ -13,6 +14,7 @@
 #include <mpi.h>
 
 #include <cstdio>
+#include <string>
 #include <vector>
 
 using namespace smesh;
@@ -38,31 +40,37 @@ static std::shared_ptr<Exchange> make_exchange(const std::shared_ptr<Communicato
 }
 
 int main(int argc, char *argv[]) {
+    std::string which;
+    for (int i = 1; i < argc; i++) {
+        if (std::string(argv[i]) == "destroy" || std::string(argv[i]) == "finalize") which = argv[i];
+    }
+    if (which != "destroy" && which != "finalize") {
+        fprintf(stderr, "usage: %s destroy|finalize\n", argv[0]);
+        return SMESH_TEST_FAILURE;
+    }
     const ptrdiff_t big = ptrdiff_t(1) << 20;  // 8 MiB of f64 per message.
 
     std::shared_ptr<Exchange> survivor;
-    std::vector<f64>          survivor_values((size_t)(2 * big), 0);
-    int                       err  = 0;
+    std::vector<f64>          values((size_t)(2 * big), 1);
     int                       rank = 0;
     {
         auto context = initialize(argc, argv);
         auto comm    = context->communicator();
         rank         = comm->rank();
 
-        // (b) Posted by rank 0 alone, then the exchange is destroyed.
-        {
-            auto             x = make_exchange(comm, big, big);
-            std::vector<f64> v((size_t)(2 * big), 1);
-            if (rank == 0) SMESH_TEST_ASSERT(x->gather_begin(v.data()) == SMESH_SUCCESS);
+        if (which == "destroy") {
+            {
+                auto x = make_exchange(comm, big, big);
+                if (rank == 0) SMESH_TEST_ASSERT(x->gather_begin(values.data()) == SMESH_SUCCESS);
+            }  // Rank 0 aborts here.
+            MPI_Barrier(comm->get());
+        } else {
+            survivor = make_exchange(comm, big, big);
+            if (rank == 0) SMESH_TEST_ASSERT(survivor->gather_begin(values.data()) == SMESH_SUCCESS);
         }
-        MPI_Barrier(comm->get());
+    }  // The context finalizes MPI: rank 0 aborts there with "finalize".
+    survivor.reset();
 
-        // (a) Posted by rank 0 alone, and still pending when the context finalizes MPI.
-        survivor = make_exchange(comm, big, big);
-        if (rank == 0) SMESH_TEST_ASSERT(survivor->gather_begin(survivor_values.data()) == SMESH_SUCCESS);
-    }
-    survivor.reset();  // MPI is finalized: frees what is left, calls no MPI.
-
-    if (!err) printf("[%d] exchange_give_up_mpi_test: no gather given up waited\n", rank);
-    return err ? SMESH_TEST_FAILURE : SMESH_TEST_SUCCESS;
+    printf("[%d] exchange_pending_gather_mpi_test %s: not aborted\n", rank, which.c_str());
+    return SMESH_TEST_SUCCESS;
 }

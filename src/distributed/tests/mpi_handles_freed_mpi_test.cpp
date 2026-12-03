@@ -7,9 +7,9 @@
 // called MPI_Finalize requires that none is left. The Exchange is then destroyed with MPI
 // finalized, which must not call MPI.
 //
-// An Exchange destroyed with a gather pending gives it up. The surviving Exchange has a gather
-// pending at MPI_Finalize (a ghost node owned by the next rank), which MPI_Finalize gives up: its
-// handles are freed all the same, and no interposed call may come after MPI_Finalize.
+// An Exchange is destroyed after a gather, and the surviving Exchange gathers (a ghost node owned
+// by the next rank) before MPI_Finalize: its handles are freed all the same, and no interposed call
+// may come after MPI_Finalize. (A gather left pending aborts: exchange_pending_gather_mpi_test.)
 //
 // Where the interposition sees none of smesh's calls (macOS's two-level namespace binds them to
 // the MPI library) the test can prove nothing and is skipped (77, ctest's SKIP_RETURN_CODE).
@@ -169,10 +169,12 @@ int main(int argc, char *argv[]) {
     std::vector<f64>          values((size_t)n_owned + 1, -1);  // The survivor's gather's.
     int                       err  = 0;
     int                       rank = 0;
+    int                       size = 1;
     {
         auto context = initialize(argc, argv);
         auto comm    = context->communicator();
         rank         = comm->rank();
+        size         = comm->size();
 
         // Made once per (type, count) and operation, then reused.
         for (int repeat = 0; repeat < 2; repeat++) {
@@ -201,16 +203,22 @@ int main(int argc, char *argv[]) {
             return SMESH_TEST_FAILURE;
         }
 
-        // Destroyed with a gather pending: given up, without waiting.
+        // Destroyed after a gather.
         {
             std::vector<f64> scratch((size_t)n_owned + 1, 0);
-            auto             pending = make_exchange(comm, true);
-            if (pending->gather_begin(scratch.data()) != SMESH_SUCCESS) return SMESH_TEST_FAILURE;
+            auto             gathered = make_exchange(comm, true);
+            if (gathered->gather_begin(scratch.data()) != SMESH_SUCCESS) return SMESH_TEST_FAILURE;
+            if (gathered->gather_wait() != SMESH_SUCCESS) return SMESH_TEST_FAILURE;
         }
 
-        // Left pending: the context's MPI_Finalize gives it up.
+        // The survivor gathers, then outlives the context.
         for (ptrdiff_t i = 0; i < n_owned; i++) values[(size_t)i] = rank * 10.0 + (double)i;
         if (survivor->gather_begin(values.data()) != SMESH_SUCCESS) return SMESH_TEST_FAILURE;
+        if (survivor->gather_wait() != SMESH_SUCCESS) return SMESH_TEST_FAILURE;
+        if (size > 1 && values[(size_t)n_owned] != ((rank + 1) % size) * 10.0) {
+            fprintf(stderr, "[%d] the survivor's gather: ghost %g\n", rank, values[(size_t)n_owned]);
+            err = 1;
+        }
     }  // The context finalizes MPI.
 
     if (!finalized_here) {
