@@ -82,5 +82,18 @@ int main() {
         return 1;
     }
     printf("thread_scratch_test: %d payloads held by %d threads\n", holding.load(), threads);
+
+    // release_all frees every thread's payload at once; a later use acquires again, and exit frees that.
+    smesh::ThreadScratch<Payload>::release_all();
+    if (holding.load() != 0) {
+        fprintf(stderr, "thread_scratch_test: %d payloads held after release_all\n", holding.load());
+        return 1;
+    }
+    smesh::ThreadScratch<Payload>::get().acquire();
+    if (holding.load() != 1) {
+        fprintf(stderr, "thread_scratch_test: %d payloads held after reuse\n", holding.load());
+        return 1;
+    }
+    printf("thread_scratch_test: release_all freed every payload\n");
     return 0;
 }

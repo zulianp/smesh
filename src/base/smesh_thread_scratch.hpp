@@ -22,6 +22,15 @@ public:
         return node.payload;
     }
 
+    // Frees every listed thread's payload now, the caller's included, as at exit: for payloads that
+    // must be freed before exit, device memory under chipStar (smesh_context.hpp,
+    // at_context_teardown). No other thread may be using its payload meanwhile. A later get()
+    // returns the emptied payload, which grows again.
+    static void release_all() {
+        Lock lock;
+        for (Node *n = head(); n; n = n->next) n->payload = Payload();
+    }
+
 private:
     struct Node {
         Payload payload;
@@ -48,10 +57,7 @@ private:
     // destroyed before it, its own thread_local). The nodes stay listed: a thread that ends after
     // this unlinks its node, now holding nothing.
     struct Reaper {
-        ~Reaper() {
-            Lock lock;
-            for (Node *n = head(); n; n = n->next) n->payload = Payload();
-        }
+        ~Reaper() { release_all(); }
     };
 
     // The list and its lock are trivially destructible, so they stay valid for threads that end
