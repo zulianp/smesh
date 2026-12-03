@@ -12,6 +12,7 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(SMESH_ENABLE_MPI)
@@ -298,7 +299,9 @@ bool drop_gather(Exchange::Impl *const impl) {
     }
     if (!impl->gathers_releasing.load(std::memory_order_relaxed)) return false;
   }
+  // The releasing thread may wait in MPI_Waitall meanwhile: give up the core.
   while (impl->gathers_releasing.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
   }
   return true;
 }
