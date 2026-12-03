@@ -376,6 +376,11 @@ if(SMESH_ENABLE_TESTING)
                     # hang is a failure.
                     set_tests_properties("${_test_target}_np${_np}" PROPERTIES TIMEOUT 120)
                 endif()
+                if(_test_target STREQUAL "collective_symmetry_mpi_test")
+                    # Ranks holding nothing, or something different, take the same collectives:
+                    # a hang is a failure.
+                    set_tests_properties("${_test_target}_np${_np}" PROPERTIES TIMEOUT 120)
+                endif()
                 if(_test_target STREQUAL "mpi_handles_freed_mpi_test")
                     # 77: the interposition saw none of smesh's MPI calls, so it can prove nothing.
                     set_tests_properties("${_test_target}_np${_np}" PROPERTIES SKIP_RETURN_CODE 77)
