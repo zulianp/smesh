@@ -4,8 +4,8 @@
 // enables the device communicator and leaves it idle: none takes it up (ready()), so a failure kept
 // on the set-up thread would surface nowhere, and the peers would wait at teardown for ever. Exits
 // 0 when the set-up succeeded (the expect-abort test then fails), 77 (skipped) when two ranks of a
-// node would share a device, where NCCL's set-up would fail for that reason alone. A build with
-// MPI and NCCL.
+// node would share a device, where NCCL's set-up would fail for that reason alone, 1 when a CUDA
+// query fails. A build with MPI and NCCL.
 
 #include "smesh_communicator.hpp"
 #include "smesh_context.hpp"
@@ -35,19 +35,29 @@ int main(int argc, char *argv[]) {
         int node_rank = 0, node_size = 1, n_devices = 0;
         MPI_Comm_rank(node, &node_rank);
         MPI_Comm_size(node, &node_size);
-        if (cudaGetDeviceCount(&n_devices) != cudaSuccess) n_devices = 0;
-        const int device = n_devices > 0 ? node_rank % n_devices : 0;
+        // A failing query fails the probe (1), never skips it.
+        int failed = 0;
+        cudaError_t e = cudaGetDeviceCount(&n_devices);
+        if (e == cudaSuccess && n_devices < 1) e = cudaErrorNoDevice;
+        const int device = e == cudaSuccess ? node_rank % n_devices : 0;
         char bus[32] = {0};
-        if (n_devices > 0) cudaDeviceGetPCIBusId(bus, sizeof(bus), device);
+        if (e == cudaSuccess) e = cudaDeviceGetPCIBusId(bus, sizeof(bus), device);
+        if (e != cudaSuccess) {
+            fprintf(stderr, "device_communicator_failure_probe: rank %d: CUDA query failed: %s\n", comm->rank(),
+                    cudaGetErrorString(e));
+            failed = 1;
+        }
         std::vector<char> buses(32 * size_t(node_size));
         MPI_Allgather(bus, 32, MPI_CHAR, buses.data(), 32, MPI_CHAR, node);
         MPI_Comm_free(&node);
         std::set<std::string> distinct;
         for (int r = 0; r < node_size; ++r) distinct.insert(std::string(&buses[32 * size_t(r)], 32));
-        int shared = (n_devices == 0 || int(distinct.size()) < node_size) ? 1 : 0;
+        int flags[2] = {failed, int(distinct.size()) < node_size ? 1 : 0};
         // Alike on every rank: the job's ranks decide together.
-        MPI_Allreduce(MPI_IN_PLACE, &shared, 1, MPI_INT, MPI_MAX, comm->get());
-        if (shared) {
+        MPI_Allreduce(MPI_IN_PLACE, flags, 2, MPI_INT, MPI_MAX, comm->get());
+        if (flags[0]) {
+            ret = 1;
+        } else if (flags[1]) {
             if (comm->rank() == 0) {
                 printf("device_communicator_failure_probe: skipped: %d distinct devices for %d ranks on a node\n",
                        int(distinct.size()), node_size);
