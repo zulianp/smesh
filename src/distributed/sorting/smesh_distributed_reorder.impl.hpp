@@ -101,7 +101,8 @@ int distributed_reorder_elements(
     geom_t *const SMESH_RESTRICT *const SMESH_RESTRICT points,
     large_idx_t *const SMESH_RESTRICT sorted_ids, Ordering ordering,
     const int spatial_dim) {
-  if (!sorted_ids) {
+  // A rank without elements may pass no array (std::vector<large_idx_t>(0).data() is null).
+  if (n_local_elements > 0 && !sorted_ids) {
     SMESH_ERROR("distributed_reorder_elements: no output array\n");
     return SMESH_FAILURE;
   }

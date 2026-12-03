@@ -18,6 +18,9 @@
 #include <string>
 #include <vector>
 
+#include "smesh_alloc.hpp"
+#include "smesh_distributed_read.hpp"
+#include "smesh_distributed_reorder.hpp"
 #include "smesh_mesh.hpp"
 #include "smesh_semistructured.hpp"
 #include "smesh_sideset.hpp"
@@ -173,6 +176,45 @@ static int test_fewer_elements_than_ranks() {
     return SMESH_TEST_SUCCESS;
 }
 
+// distributed_reorder_elements with fewer elements than ranks, called as parallel_sfc_test does:
+// a rank without elements passes std::vector<large_idx_t>(0).data(), a null pointer. Every rank
+// returns the file order.
+static int test_reorder_empty_rank_null_output() {
+    auto comm = Communicator::world();
+    if (comm->size() < 2) {
+        return SMESH_TEST_SUCCESS;  // the cases need ranks to differ
+    }
+    const Path path = shared_tmp_path("smesh_cs_reorder");
+    if (comm->rank() == 0) {
+        std::filesystem::remove_all(path.to_string());
+        SMESH_TEST_ASSERT(Mesh::create_hex8_cube(Communicator::self(), 1, 1, 1)->write(path) == SMESH_SUCCESS);
+    }
+    comm->barrier();
+    int       nxe = 0, sdim = 0;
+    ptrdiff_t n_local = 0, n_global = 0, n_local_nodes = 0, n_global_nodes = 0;
+    idx_t   **elements = nullptr;
+    geom_t  **points   = nullptr;
+    SMESH_TEST_ASSERT(mesh_block_from_folder<idx_t>(comm->get(), path, &nxe, &elements, &n_local, &n_global) ==
+                      SMESH_SUCCESS);
+    SMESH_TEST_ASSERT(mesh_coordinates_from_folder<geom_t>(comm->get(), path, &sdim, &points, &n_local_nodes,
+                                                           &n_global_nodes) == SMESH_SUCCESS);
+    SMESH_TEST_EQ(static_cast<i64>(n_global), static_cast<i64>(1));
+    std::vector<large_idx_t> sorted_ids(static_cast<size_t>(n_local));
+    SMESH_TEST_ASSERT(-comm->max(-static_cast<i64>(n_local)) == 0);  // some rank passes null
+    const int status = distributed_reorder_elements<idx_t, geom_t>(
+            comm->get(), nxe, n_local, n_global, elements, n_global_nodes, points, sorted_ids.data());
+    SMESH_TEST_EQ(status, SMESH_SUCCESS);
+    for (ptrdiff_t e = 0; e < n_local; ++e) {
+        SMESH_TEST_EQ(static_cast<i64>(sorted_ids[static_cast<size_t>(e)]), static_cast<i64>(0));
+    }
+    for (int d = 0; d < nxe; ++d) SMESH_FREE(elements[d]);
+    SMESH_FREE(elements);
+    for (int d = 0; d < sdim; ++d) SMESH_FREE(points[d]);
+    SMESH_FREE(points);
+    remove_on_rank0(path);
+    return SMESH_TEST_SUCCESS;
+}
+
 // F3: two blocks, the second without elements: skin_sideset returns the first block's skin on
 // every rank, including ranks without any skin of it.
 static int test_skin_sideset_multiblock() {
@@ -298,6 +340,7 @@ static int test_write_missing_parent() {
 int main(int argc, char **argv) {
     SMESH_UNIT_TEST_INIT(argc, argv);
     SMESH_RUN_TEST(test_fewer_elements_than_ranks);
+    SMESH_RUN_TEST(test_reorder_empty_rank_null_output);
     SMESH_RUN_TEST(test_skin_sideset_multiblock);
     SMESH_RUN_TEST(test_mixed_arity_skins);
     SMESH_RUN_TEST(test_nodeset_from_sideset_empty_rank);
