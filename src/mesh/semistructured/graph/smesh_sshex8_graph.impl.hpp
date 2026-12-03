@@ -607,6 +607,7 @@ namespace smesh {
 
             SMESH_FREE(rowptr);
             SMESH_FREE(colidx);
+            SMESH_FREE(edge_idx);
 
             index_base += (nedges * nxedge);
 
