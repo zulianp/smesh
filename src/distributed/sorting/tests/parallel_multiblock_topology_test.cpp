@@ -1004,7 +1004,9 @@ static int check_nodeset_and_surface_vs_serial(
       key[static_cast<size_t>(ln)] =
           static_cast<idx_t>(node_mapping->data()[local]);
     }
-    std::sort(key.begin(), key.begin() + nnxs);
+    // The whole key, padding included, as the serial faces are sorted: a length the compiler
+    // knows (GCC 13 flags a sort over begin() + nnxs as out of bounds).
+    std::sort(key.begin(), key.end());
     bool found = false;
     for (size_t j = 0; j < serial_faces.size(); ++j) {
       if (claimed[j]) {
@@ -1052,7 +1054,7 @@ serial_nodeset_and_faces(const std::shared_ptr<Mesh> &serial,
           surface->data()[ln][e];
     }
     std::sort((*faces)[static_cast<size_t>(e)].begin(),
-              (*faces)[static_cast<size_t>(e)].begin() + nnxs);
+              (*faces)[static_cast<size_t>(e)].end());
   }
 }
 

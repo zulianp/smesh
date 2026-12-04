@@ -4,6 +4,7 @@
 #include "smesh_config.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 
 namespace smesh {
@@ -20,6 +21,10 @@ inline void *checked_malloc(size_t nbytes, const char *file, int line) {
   return ptr;
 }
 inline void *checked_calloc(size_t n, size_t size, const char *file, int line) {
+  // No object exceeds PTRDIFF_MAX bytes: a larger request (a negative count cast to size_t, or an
+  // overflowing product) fails here, which also bounds n for the compiler's size check.
+  if (size && n > static_cast<size_t>(PTRDIFF_MAX) / size)
+    alloc_failed(SIZE_MAX, file, line);
   void *ptr = (n && size) ? std::calloc(n, size) : std::calloc(1, 1);
   if (!ptr) alloc_failed(n * size, file, line);
   return ptr;
