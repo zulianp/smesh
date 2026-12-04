@@ -55,7 +55,9 @@ public:
 
 DeviceCommunicator::DeviceCommunicator() : impl_(std::make_unique<Impl>()) {}
 
-// The result is not checked: at exit CUDA may have been torn down already.
+// The result is not checked: at exit CUDA may have been torn down already. Not during a graph
+// capture (see the declaration): ncclCommDestroy, and cudaFree on a device without memory pools,
+// are illegal there; cudaFreeAsync on the set-up's stream is not.
 DeviceCommunicator::~DeviceCommunicator() {
   if (impl_->init.joinable()) impl_->init.join();
   if (impl_->init_buffer) {
