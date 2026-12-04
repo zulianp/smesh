@@ -40,6 +40,12 @@ public:
   // with the ranks connected for reductions (a first reduction, by every rank of the node).
   std::thread init;
   double init_seconds{0};
+  // The first reduction's stream and buffer, released with the communicator, on the thread that
+  // owns it: the set-up thread makes only NCCL's calls and waits for that stream, and a release
+  // at the first use could fall inside the caller's graph capture (cudaFree is illegal there).
+  cudaStream_t init_stream{nullptr};
+  double *init_buffer{nullptr};
+  bool init_pools{false};
   int rank{0};
   int size{1};
   bool whole{true};
@@ -52,6 +58,11 @@ DeviceCommunicator::DeviceCommunicator() : impl_(std::make_unique<Impl>()) {}
 // The result is not checked: at exit CUDA may have been torn down already.
 DeviceCommunicator::~DeviceCommunicator() {
   if (impl_->init.joinable()) impl_->init.join();
+  if (impl_->init_buffer) {
+    (void)(impl_->init_pools ? cudaFreeAsync(impl_->init_buffer, impl_->init_stream)
+                             : cudaFree(impl_->init_buffer));
+  }
+  if (impl_->init_stream) (void)cudaStreamDestroy(impl_->init_stream);
   if (impl_->comm) (void)ncclCommDestroy(impl_->comm);
 }
 
@@ -71,12 +82,13 @@ ncclComm_t ready(DeviceCommunicator::Impl &impl) {
 
 // A failure on the set-up thread ends the job there: a rank that never uses the communicator
 // never joins the thread, and its node peers would wait in NCCL's set-up for it forever. The one
-// deliberate exception to MPI_THREAD_FUNNELED: MPI_Abort from this thread, and no other MPI call
+// accepted exception to the thread level MPI was initialised with (SINGLE or FUNNELED, neither of
+// which allows another thread to call MPI): MPI_Abort from this thread, and no other MPI call
 // (abort_job would ask MPI_Comm_size first). Waiting to report it on the main thread is no
-// option, since that thread may never look.
+// option, since that thread may never look. It ends the job under Cray MPICH (Alps), MPICH
+// (Aurora) and Open MPI 5.
 // MPI_Initialized and MPI_Finalized may be called from any thread; with MPI not running (a
 // context that does not own MPI, finalized first) there is no job to end but this process.
-// Context initialises MPI at least FUNNELED in a build with NCCL.
 [[noreturn]] void set_up_failed(const char *what, const char *why) {
   fprintf(stderr, "DeviceCommunicator set-up: %s: %s\n", what, why);
   fflush(stderr);
@@ -290,12 +302,11 @@ void Communicator::enable_device() const {
   // thread by every rank of the node, which all enter here: made at a rank's first use instead,
   // it would wait for ranks that never use the communicator (a gather with no peers on the node).
   // Its stream and buffer are queued here, where a failure ends the job by SMESH_ERROR; the
-  // thread queues NCCL's reduction and the buffer's release on that stream and waits for it alone.
-  // Stream-ordered (cudaMallocAsync, cudaFreeAsync), nothing here or there synchronises with the
-  // caller's work on its own streams (cudaFree would wait for the whole device). A device without
-  // stream-ordered memory pools takes cudaMalloc and cudaFree, the latter after the stream's
-  // synchronisation. CUDA only: a HIP build has no NCCL (cmake/SMESHDependencies.cmake), so this
-  // file is not built there.
+  // thread queues NCCL's reduction on that stream and waits for it alone. Stream-ordered
+  // (cudaMallocAsync, and cudaFreeAsync with the communicator), nothing here or there synchronises
+  // with the caller's work on its own streams. A device without stream-ordered memory pools takes
+  // cudaMalloc, and cudaFree with the communicator. CUDA only: a HIP build has no NCCL
+  // (cmake/SMESHDependencies.cmake), so this file is not built there.
   if (fail == 1) {
     SMESH_ERROR("DeviceCommunicator set-up: allocation: forced (SMESH_DEVICE_COMMUNICATOR_FAIL)\n");
   }
@@ -310,13 +321,16 @@ void Communicator::enable_device() const {
     SMESH_CUDA_CHECK(cudaMalloc(&warm, sizeof(double)));
   }
   SMESH_CUDA_CHECK(cudaMemsetAsync(warm, 0, sizeof(double), stream));
+  impl.init_stream = stream;
+  impl.init_buffer = warm;
+  impl.init_pools = pools != 0;
   DeviceCommunicator::Impl *const p = &impl;
   // The thread inherits this one's CPUs, under OpenMP's binding a single core, which the two
   // would share: the caller's set-up then took the 3 s longer (mesh input 1.0 -> 4.3 s, FF200 on 4
   // GPUs). It runs next to the GPU instead.
   cpu_set_t cpus;
   const bool near = cpus_near(device, &cpus);
-  impl.init = std::thread([p, id, device, near, cpus, stream, warm, pools, fail]() {
+  impl.init = std::thread([p, id, device, near, cpus, stream, warm, fail]() {
     const double start = time_seconds();
     if (near) pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
     if (cudaSetDevice(device) != cudaSuccess) set_up_failed("cudaSetDevice", "failed");
@@ -326,10 +340,7 @@ void Communicator::enable_device() const {
     if (fail == 3) set_up_failed("ncclAllReduce", "forced (SMESH_DEVICE_COMMUNICATOR_FAIL)");
     r = ncclAllReduce(warm, warm, 1, ncclFloat64, ncclSum, p->comm, stream);
     if (r != ncclSuccess) set_up_failed("ncclAllReduce", ncclGetErrorString(r));
-    cudaError_t c = pools ? cudaFreeAsync(warm, stream) : cudaSuccess;
-    if (c == cudaSuccess) c = cudaStreamSynchronize(stream);
-    if (c == cudaSuccess && !pools) c = cudaFree(warm);
-    if (c == cudaSuccess) c = cudaStreamDestroy(stream);
+    const cudaError_t c = cudaStreamSynchronize(stream);
     if (c != cudaSuccess) set_up_failed("the first reduction", cudaGetErrorString(c));
     p->init_seconds = time_seconds() - start;
   });
