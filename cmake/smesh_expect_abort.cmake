@@ -4,6 +4,7 @@
 # SKIP_REGULAR_EXPRESSION covers older ones). A command run under timeout passes its limit as
 # SMESH_HANG (seconds): a run that lasts it was ended by timeout, whatever its exit (124, or 137
 # when the launcher ignored SIGTERM and was killed), and fails, even if the message came first.
+# Timed in whole seconds, it fails from SMESH_HANG - 1 on.
 # Ended by a signal before it (CMake reports its name, not a number) is an abort.
 string(REPLACE "|" ";" _command "${SMESH_COMMAND}")
 string(TIMESTAMP _start "%s" UTC)
@@ -21,7 +22,10 @@ if(DEFINED SMESH_SKIP AND NOT SMESH_SKIP STREQUAL "" AND "${_out}${_err}" MATCHE
     endif()
     return()
 endif()
-if(DEFINED SMESH_HANG AND _seconds GREATER_EQUAL SMESH_HANG)
+if(DEFINED SMESH_HANG)
+    math(EXPR _hang_from "${SMESH_HANG} - 1")
+endif()
+if(DEFINED SMESH_HANG AND _seconds GREATER_EQUAL _hang_from)
     message(FATAL_ERROR "hung: ended by timeout after ${_seconds} s (limit ${SMESH_HANG} s), not by the abort: ${_result}")
 endif()
 if(_result EQUAL 124 OR _result MATCHES "timeout")
