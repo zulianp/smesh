@@ -389,14 +389,16 @@ if(SMESH_ENABLE_TESTING)
         elseif(_test_target STREQUAL "device_communicator_failure_probe")
             # Death tests: the device communicator's set-up failing on rank 1 (its allocation, NCCL's
             # set-up, the first reduction) by SMESH_DEVICE_COMMUNICATOR_FAIL must end the job with
-            # that forced failure's message, never hang. Skipped (77) on a node with fewer devices
-            # than ranks. The launch runs under timeout, which ends the launcher and so its ranks
-            # (execute_process's own timeout would end only its child).
+            # that forced failure's message, never hang. Skipped (77) when two ranks of a node would
+            # share a device. The launch runs under timeout, which ends the launcher and so its ranks
+            # (execute_process's own timeout would end only its child); a run that lasts its limit
+            # (SMESH_HANG) fails, whatever its exit (124, or 137 when killed).
             if(SMESH_ENABLE_MPI AND SMESH_ENABLE_NCCL)
                 find_program(SMESH_TIMEOUT_EXECUTABLE timeout)
+                set(_hang 50)
                 set(_timeout_prefix)
                 if(SMESH_TIMEOUT_EXECUTABLE)
-                    set(_timeout_prefix ${SMESH_TIMEOUT_EXECUTABLE} --kill-after=10 50)
+                    set(_timeout_prefix ${SMESH_TIMEOUT_EXECUTABLE} --kill-after=10 ${_hang})
                 endif()
                 foreach(_np 2 4)
                     foreach(_stage alloc init connect)
@@ -409,7 +411,7 @@ if(SMESH_ENABLE_TESTING)
                             COMMAND ${CMAKE_COMMAND} "-DSMESH_COMMAND=${_command}"
                                     "-DSMESH_EXPECT=forced \\(SMESH_DEVICE_COMMUNICATOR_FAIL\\)"
                                     "-DSMESH_SKIP=device_communicator_failure_probe: skipped"
-                                    -DSMESH_TIMEOUT=70
+                                    -DSMESH_HANG=${_hang} -DSMESH_TIMEOUT=70
                                     -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/smesh_expect_abort.cmake)
                         set_tests_properties("${_test_target}_${_stage}_np${_np}" PROPERTIES
                             LABELS "mpi" PROCESSORS ${_np} TIMEOUT 120 SKIP_RETURN_CODE 77

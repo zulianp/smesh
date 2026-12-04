@@ -173,6 +173,11 @@ Context::Context(int argc, char *argv[]) : impl_(std::make_unique<Impl>()) {
 #ifdef _OPENMP
   need_funneled = omp_get_max_threads() > 1 ? 1 : 0;
 #endif
+#ifdef SMESH_ENABLE_NCCL
+  // The device communicator's set-up runs on a thread of its own, which calls MPI_Abort when the
+  // set-up fails (smesh_device_communicator.cu): FUNNELED for that thread, whatever OpenMP has.
+  need_funneled = 1;
+#endif
   if (need_funneled) {
     int provided = MPI_THREAD_SINGLE;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
