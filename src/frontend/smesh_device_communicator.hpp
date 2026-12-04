@@ -29,6 +29,10 @@ class Communicator;
 /// a node its exchange took a quarter of MPI's time and every value arrived.
 class DeviceCommunicator {
 public:
+  /// Releases NCCL's communicator (ncclCommDestroy) and, on a device without stream-ordered memory
+  /// pools, the set-up's buffer (cudaFree), neither legal inside a CUDA graph capture in global
+  /// mode: a device-enabled communicator (one freed by MPI_Comm_free included) must not be
+  /// destroyed while the process captures a graph.
   ~DeviceCommunicator();
 
   /// This rank among the node's ranks, and their number.

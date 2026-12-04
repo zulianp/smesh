@@ -35,10 +35,10 @@ int main(int argc, char *argv[]) {
         int node_rank = 0, node_size = 1, n_devices = 0;
         MPI_Comm_rank(node, &node_rank);
         MPI_Comm_size(node, &node_size);
-        // No device skips the probe; any other failing query fails it (1).
+        // No device, or no driver for it, skips the probe; any other failing query fails it (1).
         int failed = 0, no_device = 0;
         cudaError_t e = cudaGetDeviceCount(&n_devices);
-        if (e == cudaErrorNoDevice || (e == cudaSuccess && n_devices < 1)) {
+        if (e == cudaErrorNoDevice || e == cudaErrorInsufficientDriver || (e == cudaSuccess && n_devices < 1)) {
             no_device = 1;
             n_devices = 0;
             e = cudaSuccess;
