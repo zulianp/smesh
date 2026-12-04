@@ -76,6 +76,11 @@ int main(int argc, char *argv[]) {
             comm->barrier();
             if (comm->rank() == 0) printf("device_communicator_failure_probe: set-up left idle, no failure\n");
         }
+        // A launcher may end the job at the first rank's nonzero exit (srun): the verdict is out
+        // before any rank leaves.
+        fflush(stdout);
+        fflush(stderr);
+        MPI_Barrier(comm->get());
     }
 #endif
     return ret;
