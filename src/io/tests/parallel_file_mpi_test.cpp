@@ -38,14 +38,18 @@ Path tmp_path(const Communicator &comm, const char *name) {
   return Path(buf);
 }
 
-int round_trip(const bool non_blocking) {
+/// The four ways to write: collective or per rank, blocking or not.
+enum Way { AT_ALL = 0, IAT_ALL = 1, AT = 2, IAT = 3 };
+
+int round_trip(const Way way) {
   auto comm = Communicator::world();
   const int rank = comm->rank();
-  const Path path = tmp_path(*comm, non_blocking ? "nb.bin" : "b.bin");
+  const char *names[] = {"at_all.bin", "iat_all.bin", "at.bin", "iat.bin"};
+  const Path path = tmp_path(*comm, names[way]);
 
   std::vector<double> a;
   std::vector<int> b;
-  fill(rank, &a, &b, non_blocking ? 1 : 0);
+  fill(rank, &a, &b, int(way));
   const i64 bytes = i64(a.size() * sizeof(double) + b.size() * sizeof(int));
   const i64 offset = offset_of(*comm, bytes);
 
@@ -54,11 +58,21 @@ int round_trip(const bool non_blocking) {
     SMESH_TEST_ASSERT(f != nullptr);
     FileSlice s[2] = {{a.data(), i64(a.size() * sizeof(double))}, {b.data(), i64(b.size() * sizeof(int))}};
     const int n = b.empty() ? 1 : 2;
-    if (non_blocking) {
+    switch (way) {
+    case AT_ALL:
+      SMESH_TEST_ASSERT(f->write_at_all(offset, s, n) == SMESH_SUCCESS);
+      break;
+    case IAT_ALL:
       SMESH_TEST_ASSERT(f->iwrite_at_all(offset, s, n) == SMESH_SUCCESS);
       SMESH_TEST_ASSERT(f->wait() == SMESH_SUCCESS);
-    } else {
-      SMESH_TEST_ASSERT(f->write_at_all(offset, s, n) == SMESH_SUCCESS);
+      break;
+    case AT:
+      SMESH_TEST_ASSERT(f->write_at(offset, s, n) == SMESH_SUCCESS);
+      break;
+    case IAT:
+      SMESH_TEST_ASSERT(f->iwrite_at(offset, s, n) == SMESH_SUCCESS);
+      SMESH_TEST_ASSERT(f->wait() == SMESH_SUCCESS);
+      break;
     }
     SMESH_TEST_ASSERT(f->sync() == SMESH_SUCCESS);
     SMESH_TEST_ASSERT(f->close() == SMESH_SUCCESS);
@@ -92,8 +106,10 @@ int round_trip(const bool non_blocking) {
   return SMESH_TEST_SUCCESS;
 }
 
-int test_blocking() { return round_trip(false); }
-int test_non_blocking() { return round_trip(true); }
+int test_write_at_all() { return round_trip(AT_ALL); }
+int test_iwrite_at_all() { return round_trip(IAT_ALL); }
+int test_write_at() { return round_trip(AT); }
+int test_iwrite_at() { return round_trip(IAT); }
 
 int test_missing_file() {
   auto comm = Communicator::world();
@@ -134,8 +150,10 @@ int test_rename_and_remove() {
 
 int main(int argc, char *argv[]) {
   SMESH_UNIT_TEST_INIT(argc, argv);
-  SMESH_RUN_TEST(test_blocking);
-  SMESH_RUN_TEST(test_non_blocking);
+  SMESH_RUN_TEST(test_write_at_all);
+  SMESH_RUN_TEST(test_iwrite_at_all);
+  SMESH_RUN_TEST(test_write_at);
+  SMESH_RUN_TEST(test_iwrite_at);
   SMESH_RUN_TEST(test_missing_file);
   SMESH_RUN_TEST(test_rename_and_remove);
   SMESH_UNIT_TEST_FINALIZE();

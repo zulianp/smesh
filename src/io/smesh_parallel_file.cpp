@@ -45,6 +45,20 @@ int pwrite_all(const int fd, i64 offset, const FileSlice *slices, const int n) {
   return 0;
 }
 
+/// This rank's slices written with POSIX I/O through a descriptor of its own (the file exists),
+/// synced when asked; 0 or 1.
+int posix_write(const Path &path, const i64 offset, const FileSlice *slices, const int n, const bool sync) {
+  i64 bytes = 0;
+  for (int s = 0; s < n; ++s) bytes += slices[s].bytes;
+  if (bytes == 0) return 0;
+  const int fd = ::open(path.c_str(), O_WRONLY);
+  if (fd < 0) return 1;
+  int err = pwrite_all(fd, offset, slices, n);
+  if (sync) err = ::fsync(fd) != 0 || err;
+  err = ::close(fd) != 0 || err;
+  return err;
+}
+
 /// Agreement over the ranks: SMESH_FAILURE everywhere when some rank failed.
 int agree(const Communicator &comm, const int local_err) {
   return comm.max(local_err ? 1 : 0) ? SMESH_FAILURE : SMESH_SUCCESS;
@@ -130,9 +144,15 @@ public:
   }
 #endif
 
-  /// The background write (iwrite_at_all): a thread with its own POSIX descriptor, no MPI calls.
+  /// iwrite_at: a thread with its own POSIX descriptor, no MPI calls.
   std::thread writer;
   int writer_err{0};
+#ifdef SMESH_ENABLE_MPI
+  /// iwrite_at_all: a nonblocking collective write per round.
+  std::vector<Round> pending_rounds;
+  std::vector<MPI_Request> requests;
+#endif
+  int pending_err{0};
 };
 
 ParallelFile::ParallelFile() : impl_(std::make_unique<Impl>()) {}
@@ -216,36 +236,68 @@ int ParallelFile::read_at_all(const i64 offset, const FileSlice *slices, const i
   return agree(*impl.comm, err);
 }
 
-int ParallelFile::iwrite_at_all(const i64 offset, const FileSlice *slices, const int n_slices) {
+int ParallelFile::write_at(const i64 offset, const FileSlice *slices, const int n_slices) {
+  auto &impl = *impl_;
+#ifdef SMESH_ENABLE_MPI
+  return posix_write(impl.path, offset, slices, n_slices, false) ? SMESH_FAILURE : SMESH_SUCCESS;
+#else
+  return pwrite_all(impl.fd, offset, slices, n_slices) ? SMESH_FAILURE : SMESH_SUCCESS;
+#endif
+}
+
+int ParallelFile::iwrite_at(const i64 offset, const FileSlice *slices, const int n_slices) {
   auto &impl = *impl_;
   if (wait() != SMESH_SUCCESS) return SMESH_FAILURE; // one write in flight at a time
   // A thread writes this rank's range through its own descriptor and syncs it. It makes no MPI
-  // call, so it progresses whatever the MPI library (ROMIO moves a nonblocking collective write
-  // only inside MPI_Wait) and needs no MPI_THREAD_MULTIPLE. The file exists: open created it.
+  // call, so it progresses whatever the MPI library and needs no MPI_THREAD_MULTIPLE.
   std::vector<FileSlice> mine(slices, slices + n_slices);
   impl.writer_err = 0;
   impl.writer = std::thread([&impl, offset, mine = std::move(mine)]() {
-    i64 bytes = 0;
-    for (auto &s : mine) bytes += s.bytes;
-    if (bytes == 0) return;
-    const int fd = ::open(impl.path.c_str(), O_WRONLY);
-    if (fd < 0) {
-      impl.writer_err = 1;
-      return;
-    }
-    int err = pwrite_all(fd, offset, mine.data(), int(mine.size()));
-    err = ::fsync(fd) != 0 || err;
-    err = ::close(fd) != 0 || err;
-    impl.writer_err = err;
+    impl.writer_err = posix_write(impl.path, offset, mine.data(), int(mine.size()), true);
   });
+  return SMESH_SUCCESS; // errors are agreed at wait()
+}
+
+int ParallelFile::iwrite_at_all(const i64 offset, const FileSlice *slices, const int n_slices) {
+  auto &impl = *impl_;
+  if (wait() != SMESH_SUCCESS) return SMESH_FAILURE; // one write in flight at a time
+#ifdef SMESH_ENABLE_MPI
+  impl.pending_rounds = Impl::rounds(*impl.comm, slices, n_slices);
+  impl.requests.assign(impl.pending_rounds.size(), MPI_REQUEST_NULL);
+  i64 at = offset;
+  for (size_t k = 0; k < impl.pending_rounds.size(); ++k) {
+    auto &r = impl.pending_rounds[k];
+    if (r.type == MPI_DATATYPE_NULL) {
+      impl.pending_err =
+          MPI_File_iwrite_at_all(impl.f, MPI_Offset(at), nullptr, 0, MPI_BYTE, &impl.requests[k]) != MPI_SUCCESS ||
+          impl.pending_err;
+    } else {
+      impl.pending_err = MPI_File_iwrite_at_all(impl.f, MPI_Offset(at), MPI_BOTTOM, 1, r.type, &impl.requests[k]) !=
+                             MPI_SUCCESS ||
+                         impl.pending_err;
+    }
+    at += r.bytes;
+  }
+#else
+  impl.pending_err = pwrite_all(impl.fd, offset, slices, n_slices);
+#endif
   return SMESH_SUCCESS; // errors are agreed at wait()
 }
 
 int ParallelFile::wait() {
   auto &impl = *impl_;
   if (impl.writer.joinable()) impl.writer.join();
-  const int err = impl.writer_err;
+  int err = impl.writer_err || impl.pending_err;
+#ifdef SMESH_ENABLE_MPI
+  if (!impl.requests.empty()) {
+    err = MPI_Waitall(int(impl.requests.size()), impl.requests.data(), MPI_STATUSES_IGNORE) != MPI_SUCCESS || err;
+    impl.requests.clear();
+  }
+  Impl::free_rounds(impl.pending_rounds);
+  impl.pending_rounds.clear();
+#endif
   impl.writer_err = 0;
+  impl.pending_err = 0;
   return agree(*impl.comm, err);
 }
 

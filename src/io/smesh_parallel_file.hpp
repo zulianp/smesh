@@ -16,11 +16,13 @@ struct FileSlice {
 };
 
 /// One file shared by the ranks of a communicator, each rank writing or reading its own byte
-/// ranges: MPI-IO in a build with MPI, POSIX pwrite/pread without. open, close, sync and the
-/// *_all calls are collective, and their result is agreed over the ranks: every rank sees the
-/// same success or failure. Each *_all call moves this rank's slices without a packing copy: an
-/// hindexed datatype over them, in collective rounds of at most 1 GiB per rank (no 2 GiB limit),
-/// and a rank may pass no slices.
+/// ranges, two ways:
+///   *_at_all  collective MPI-IO (POSIX without MPI): this rank's slices without a packing copy, an
+///             hindexed datatype over them in rounds of at most 1 GiB per rank (no 2 GiB limit);
+///             a rank may pass no slices
+///   *_at      this rank alone, POSIX I/O through a descriptor of its own (not collective)
+/// open, close, sync, wait and the *_all calls are collective, and their result is agreed over the
+/// ranks: every rank sees the same success or failure.
 class ParallelFile {
 public:
   enum Mode { READ = 0, WRITE = 1 }; ///< WRITE creates the file or truncates it
@@ -33,11 +35,17 @@ public:
   /// This rank's slices, back to back in the file from offset.
   int write_at_all(i64 offset, const FileSlice *slices, int n_slices);
   int read_at_all(i64 offset, const FileSlice *slices, int n_slices);
+  int write_at(i64 offset, const FileSlice *slices, int n_slices);
 
-  /// This rank's slices written in the background from offset, complete (and synced) at wait():
-  /// the slices must stay unchanged until then. Not collective in itself (a thread of this rank
-  /// writes with POSIX I/O, so it overlaps with or without MPI); wait() is collective.
+  /// Started now, complete at wait() (collective): the slices must stay unchanged until then. One
+  /// write in flight at a time.
+  ///   iwrite_at_all  nonblocking collective MPI-IO: overlaps where the MPI library moves it in the
+  ///                  background (Open MPI's OMPIO); ROMIO (MPICH, Cray MPICH) moves it only in
+  ///                  wait(). Without MPI it completes here.
+  ///   iwrite_at      a thread of this rank writes and syncs with POSIX I/O, no MPI calls: overlaps
+  ///                  with any MPI library and without MPI.
   int iwrite_at_all(i64 offset, const FileSlice *slices, int n_slices);
+  int iwrite_at(i64 offset, const FileSlice *slices, int n_slices);
   int wait();
 
   /// This rank alone reads bytes at offset (not collective).
