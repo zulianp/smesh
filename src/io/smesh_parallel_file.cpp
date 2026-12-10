@@ -5,22 +5,45 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <thread>
 #include <vector>
 
-#ifdef SMESH_ENABLE_MPI
-#include <mpi.h>
-#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifdef SMESH_ENABLE_MPI
+#include <mpi.h>
 #endif
 
 namespace smesh {
 
 namespace {
 
-/// Largest piece one block of a datatype (an int count of bytes) carries.
+/// Largest piece one block of a datatype (an int count of bytes) carries, and the most bytes a rank
+/// moves in one collective call: ROMIO sizes a call's datatype with an int (MPI_Type_size), so a
+/// rank's 2 GiB in one call breaks it (a crash on Cray MPICH).
 constexpr i64 kMaxPiece = i64(1) << 30;
+#ifdef SMESH_ENABLE_MPI
+constexpr i64 kMaxCall = i64(1) << 30;
+#endif
+
+/// POSIX writes of the slices from offset; 0 or 1.
+int pwrite_all(const int fd, i64 offset, const FileSlice *slices, const int n) {
+  for (int s = 0; s < n; ++s) {
+    const char *p = static_cast<const char *>(slices[s].data);
+    i64 left = slices[s].bytes;
+    while (left > 0) {
+      const ssize_t w = ::pwrite(fd, p, size_t(std::min(left, kMaxPiece)), off_t(offset));
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) return 1;
+      p += w;
+      offset += w;
+      left -= w;
+    }
+  }
+  return 0;
+}
 
 /// Agreement over the ranks: SMESH_FAILURE everywhere when some rank failed.
 int agree(const Communicator &comm, const int local_err) {
@@ -37,48 +60,58 @@ public:
 
 #ifdef SMESH_ENABLE_MPI
   MPI_File f{MPI_FILE_NULL};
-  MPI_Request request{MPI_REQUEST_NULL};
-  MPI_Datatype pending{MPI_DATATYPE_NULL};
-  int pending_err{0};
 
-  /// One hindexed datatype over this rank's slices (addresses from MPI_BOTTOM), each slice split
-  /// into pieces of at most kMaxPiece bytes. MPI_DATATYPE_NULL for no bytes.
-  static MPI_Datatype slices_type(const FileSlice *slices, const int n) {
+  /// This rank's slices cut into collective rounds of at most kMaxCall bytes, each round's pieces
+  /// (of at most kMaxPiece bytes) in one hindexed datatype (addresses from MPI_BOTTOM; NULL for a
+  /// round without bytes), the round's bytes and its file offset. Every rank runs as many rounds
+  /// (the most over the ranks), padded with empty ones.
+  struct Round {
+    MPI_Datatype type{MPI_DATATYPE_NULL};
+    i64 bytes{0};
+  };
+
+  static std::vector<Round> rounds(const Communicator &comm, const FileSlice *slices, const int n) {
+    std::vector<Round> ret;
     std::vector<int> lengths;
     std::vector<MPI_Aint> displs;
+    i64 round_bytes = 0;
+    auto close_round = [&]() {
+      Round r;
+      r.bytes = round_bytes;
+      if (!lengths.empty()) {
+        MPI_Type_create_hindexed(int(lengths.size()), lengths.data(), displs.data(), MPI_BYTE, &r.type);
+        MPI_Type_commit(&r.type);
+      }
+      ret.push_back(r);
+      lengths.clear();
+      displs.clear();
+      round_bytes = 0;
+    };
     for (int s = 0; s < n; ++s) {
-      for (i64 b = 0; b < slices[s].bytes; b += kMaxPiece) {
+      for (i64 b = 0; b < slices[s].bytes;) {
+        const i64 len = std::min({kMaxPiece, slices[s].bytes - b, kMaxCall - round_bytes});
         MPI_Aint a;
         MPI_Get_address(static_cast<char *>(slices[s].data) + b, &a);
-        lengths.push_back(int(std::min(kMaxPiece, slices[s].bytes - b)));
+        lengths.push_back(int(len));
         displs.push_back(a);
+        round_bytes += len;
+        b += len;
+        if (round_bytes == kMaxCall) close_round();
       }
     }
-    if (lengths.empty()) return MPI_DATATYPE_NULL;
-    MPI_Datatype t;
-    MPI_Type_create_hindexed(int(lengths.size()), lengths.data(), displs.data(), MPI_BYTE, &t);
-    MPI_Type_commit(&t);
-    return t;
+    if (round_bytes > 0) close_round();
+    const int n_rounds = int(comm.size() > 1 ? comm.max(i64(ret.size())) : i64(ret.size()));
+    ret.resize(size_t(n_rounds));
+    return ret;
+  }
+
+  static void free_rounds(std::vector<Round> &rs) {
+    for (auto &r : rs) {
+      if (r.type != MPI_DATATYPE_NULL) MPI_Type_free(&r.type);
+    }
   }
 #else
   int fd{-1};
-  int pending_err{0};
-
-  static int write_all(const int fd, i64 offset, const FileSlice *slices, const int n) {
-    for (int s = 0; s < n; ++s) {
-      const char *p = static_cast<const char *>(slices[s].data);
-      i64 left = slices[s].bytes;
-      while (left > 0) {
-        const ssize_t w = ::pwrite(fd, p, size_t(std::min(left, kMaxPiece)), off_t(offset));
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return 1;
-        p += w;
-        offset += w;
-        left -= w;
-      }
-    }
-    return 0;
-  }
 
   static int read_all(const int fd, i64 offset, const FileSlice *slices, const int n) {
     for (int s = 0; s < n; ++s) {
@@ -96,6 +129,10 @@ public:
     return 0;
   }
 #endif
+
+  /// The background write (iwrite_at_all): a thread with its own POSIX descriptor, no MPI calls.
+  std::thread writer;
+  int writer_err{0};
 };
 
 ParallelFile::ParallelFile() : impl_(std::make_unique<Impl>()) {}
@@ -135,16 +172,20 @@ int ParallelFile::write_at_all(const i64 offset, const FileSlice *slices, const 
   auto &impl = *impl_;
   int err = 0;
 #ifdef SMESH_ENABLE_MPI
-  MPI_Datatype t = Impl::slices_type(slices, n_slices);
-  MPI_Status st;
-  if (t == MPI_DATATYPE_NULL) {
-    err = MPI_File_write_at_all(impl.f, MPI_Offset(offset), nullptr, 0, MPI_BYTE, &st) != MPI_SUCCESS;
-  } else {
-    err = MPI_File_write_at_all(impl.f, MPI_Offset(offset), MPI_BOTTOM, 1, t, &st) != MPI_SUCCESS;
-    MPI_Type_free(&t);
+  auto rs = Impl::rounds(*impl.comm, slices, n_slices);
+  i64 at = offset;
+  for (auto &r : rs) {
+    MPI_Status st;
+    if (r.type == MPI_DATATYPE_NULL) {
+      err = MPI_File_write_at_all(impl.f, MPI_Offset(at), nullptr, 0, MPI_BYTE, &st) != MPI_SUCCESS || err;
+    } else {
+      err = MPI_File_write_at_all(impl.f, MPI_Offset(at), MPI_BOTTOM, 1, r.type, &st) != MPI_SUCCESS || err;
+    }
+    at += r.bytes;
   }
+  Impl::free_rounds(rs);
 #else
-  err = Impl::write_all(impl.fd, offset, slices, n_slices);
+  err = pwrite_all(impl.fd, offset, slices, n_slices);
 #endif
   return agree(*impl.comm, err);
 }
@@ -157,14 +198,18 @@ int ParallelFile::read_at_all(const i64 offset, const FileSlice *slices, const i
   for (int s = 0; s < n_slices; ++s) bytes += slices[s].bytes;
   int err = bytes > 0 && offset + bytes > size();
 #ifdef SMESH_ENABLE_MPI
-  MPI_Datatype t = Impl::slices_type(slices, n_slices);
-  MPI_Status st;
-  if (t == MPI_DATATYPE_NULL || err) { // still a participant of the collective call
-    err = MPI_File_read_at_all(impl.f, MPI_Offset(offset), nullptr, 0, MPI_BYTE, &st) != MPI_SUCCESS || err;
-  } else {
-    err = MPI_File_read_at_all(impl.f, MPI_Offset(offset), MPI_BOTTOM, 1, t, &st) != MPI_SUCCESS;
+  auto rs = Impl::rounds(*impl.comm, slices, n_slices);
+  i64 at = offset;
+  for (auto &r : rs) {
+    MPI_Status st;
+    if (r.type == MPI_DATATYPE_NULL || err) { // still a participant of the collective call
+      err = MPI_File_read_at_all(impl.f, MPI_Offset(at), nullptr, 0, MPI_BYTE, &st) != MPI_SUCCESS || err;
+    } else {
+      err = MPI_File_read_at_all(impl.f, MPI_Offset(at), MPI_BOTTOM, 1, r.type, &st) != MPI_SUCCESS;
+    }
+    at += r.bytes;
   }
-  if (t != MPI_DATATYPE_NULL) MPI_Type_free(&t);
+  Impl::free_rounds(rs);
 #else
   if (!err) err = Impl::read_all(impl.fd, offset, slices, n_slices);
 #endif
@@ -173,33 +218,34 @@ int ParallelFile::read_at_all(const i64 offset, const FileSlice *slices, const i
 
 int ParallelFile::iwrite_at_all(const i64 offset, const FileSlice *slices, const int n_slices) {
   auto &impl = *impl_;
-  if (wait() != SMESH_SUCCESS) return SMESH_FAILURE; // one request in flight at a time
-#ifdef SMESH_ENABLE_MPI
-  impl.pending = Impl::slices_type(slices, n_slices);
-  if (impl.pending == MPI_DATATYPE_NULL) {
-    impl.pending_err =
-        MPI_File_iwrite_at_all(impl.f, MPI_Offset(offset), nullptr, 0, MPI_BYTE, &impl.request) != MPI_SUCCESS;
-  } else {
-    impl.pending_err = MPI_File_iwrite_at_all(impl.f, MPI_Offset(offset), MPI_BOTTOM, 1, impl.pending,
-                                              &impl.request) != MPI_SUCCESS;
-  }
-#else
-  impl.pending_err = Impl::write_all(impl.fd, offset, slices, n_slices);
-#endif
+  if (wait() != SMESH_SUCCESS) return SMESH_FAILURE; // one write in flight at a time
+  // A thread writes this rank's range through its own descriptor and syncs it. It makes no MPI
+  // call, so it progresses whatever the MPI library (ROMIO moves a nonblocking collective write
+  // only inside MPI_Wait) and needs no MPI_THREAD_MULTIPLE. The file exists: open created it.
+  std::vector<FileSlice> mine(slices, slices + n_slices);
+  impl.writer_err = 0;
+  impl.writer = std::thread([&impl, offset, mine = std::move(mine)]() {
+    i64 bytes = 0;
+    for (auto &s : mine) bytes += s.bytes;
+    if (bytes == 0) return;
+    const int fd = ::open(impl.path.c_str(), O_WRONLY);
+    if (fd < 0) {
+      impl.writer_err = 1;
+      return;
+    }
+    int err = pwrite_all(fd, offset, mine.data(), int(mine.size()));
+    err = ::fsync(fd) != 0 || err;
+    err = ::close(fd) != 0 || err;
+    impl.writer_err = err;
+  });
   return SMESH_SUCCESS; // errors are agreed at wait()
 }
 
 int ParallelFile::wait() {
   auto &impl = *impl_;
-  int err = impl.pending_err;
-#ifdef SMESH_ENABLE_MPI
-  if (impl.request != MPI_REQUEST_NULL) {
-    MPI_Status st;
-    err = MPI_Wait(&impl.request, &st) != MPI_SUCCESS || err;
-  }
-  if (impl.pending != MPI_DATATYPE_NULL) MPI_Type_free(&impl.pending);
-#endif
-  impl.pending_err = 0;
+  if (impl.writer.joinable()) impl.writer.join();
+  const int err = impl.writer_err;
+  impl.writer_err = 0;
   return agree(*impl.comm, err);
 }
 

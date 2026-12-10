@@ -18,8 +18,9 @@ struct FileSlice {
 /// One file shared by the ranks of a communicator, each rank writing or reading its own byte
 /// ranges: MPI-IO in a build with MPI, POSIX pwrite/pread without. open, close, sync and the
 /// *_all calls are collective, and their result is agreed over the ranks: every rank sees the
-/// same success or failure. Each *_all call moves this rank's slices in one request (an hindexed
-/// datatype over them, so no packing copy and no 2 GiB limit), and a rank may pass no slices.
+/// same success or failure. Each *_all call moves this rank's slices without a packing copy: an
+/// hindexed datatype over them, in collective rounds of at most 1 GiB per rank (no 2 GiB limit),
+/// and a rank may pass no slices.
 class ParallelFile {
 public:
   enum Mode { READ = 0, WRITE = 1 }; ///< WRITE creates the file or truncates it
@@ -33,8 +34,9 @@ public:
   int write_at_all(i64 offset, const FileSlice *slices, int n_slices);
   int read_at_all(i64 offset, const FileSlice *slices, int n_slices);
 
-  /// write_at_all, started now and complete at wait(): the slices must stay unchanged until then.
-  /// Without MPI the write completes here.
+  /// This rank's slices written in the background from offset, complete (and synced) at wait():
+  /// the slices must stay unchanged until then. Not collective in itself (a thread of this rank
+  /// writes with POSIX I/O, so it overlaps with or without MPI); wait() is collective.
   int iwrite_at_all(i64 offset, const FileSlice *slices, int n_slices);
   int wait();
 
