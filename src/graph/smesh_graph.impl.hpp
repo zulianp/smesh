@@ -200,12 +200,27 @@ int create_n2n_from_n2e(
   count_t *rowptr = (count_t *)SMESH_ALLOC((nnodes + 1) * sizeof(count_t));
   idx_t *colidx = 0;
 
+  // Each node gathers nnodesxelem entries per incident element before sort and unique: a fixed stack buffer
+  // overflows (silently, the assert is compiled out with NDEBUG) for nodes in many elements, e.g. the nodes of
+  // many contact pairs. Size it by the largest node degree; the stack buffer serves the common case.
+  enum { n2n_stack_size = 4096 };
+  ptrdiff_t maxdeg = 0;
+#pragma omp parallel for reduction(max : maxdeg)
+  for (ptrdiff_t node = 0; node < nnodes; ++node) {
+    const ptrdiff_t deg = n2eptr[node + 1] - n2eptr[node];
+    maxdeg = deg > maxdeg ? deg : maxdeg;
+  }
+  const ptrdiff_t buffsize = maxdeg * nnodesxelem;
+
   {
     rowptr[0] = 0;
 
 #pragma omp parallel
     {
-      idx_t n2nbuff[4096];
+      idx_t stackbuff[n2n_stack_size];
+      idx_t *const n2nbuff = buffsize > n2n_stack_size
+                                 ? (idx_t *)SMESH_ALLOC(buffsize * sizeof(idx_t))
+                                 : stackbuff;
 #pragma omp for
       for (ptrdiff_t node = 0; node < nnodes; ++node) {
         count_t ebegin = n2eptr[node];
@@ -219,7 +234,7 @@ int create_n2n_from_n2e(
 
           for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
             idx_t neighnode = elems[edof_i][eidx];
-            assert(nneighs < 4096);
+            assert(nneighs < buffsize);
             n2nbuff[nneighs++] = neighnode;
           }
         }
@@ -227,6 +242,8 @@ int create_n2n_from_n2e(
         nneighs = sort_and_unique(n2nbuff, nneighs);
         rowptr[node + 1] = nneighs;
       }
+
+      if (n2nbuff != stackbuff) SMESH_FREE(n2nbuff);
     }
 
     // Cumulative sum
@@ -239,7 +256,10 @@ int create_n2n_from_n2e(
 
 #pragma omp parallel
     {
-      idx_t n2nbuff[4096];
+      idx_t stackbuff[n2n_stack_size];
+      idx_t *const n2nbuff = buffsize > n2n_stack_size
+                                 ? (idx_t *)SMESH_ALLOC(buffsize * sizeof(idx_t))
+                                 : stackbuff;
 #pragma omp for
       for (ptrdiff_t node = 0; node < nnodes; ++node) {
         count_t ebegin = n2eptr[node];
@@ -253,7 +273,7 @@ int create_n2n_from_n2e(
 
           for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
             idx_t neighnode = elems[edof_i][eidx];
-            assert(nneighs < 4096);
+            assert(nneighs < buffsize);
             n2nbuff[nneighs++] = neighnode;
           }
         }
@@ -264,6 +284,8 @@ int create_n2n_from_n2e(
           colidx[rowptr[node] + i] = n2nbuff[i];
         }
       }
+
+      if (n2nbuff != stackbuff) SMESH_FREE(n2nbuff);
     }
   }
 
