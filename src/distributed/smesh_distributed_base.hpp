@@ -61,7 +61,8 @@ template <typename T> inline MPI_Datatype mpi_type() {
       else if constexpr (sizeof(ptrdiff_t) == 1)
         return MPI_INT8_T;
       else {
-        static_assert(!sizeof(ptrdiff_t), "Unsupported type in smesh::mpi_type<ptrdiff_t>()");
+        // Dependent on U: a non-dependent false assertion is diagnosed eagerly by GCC < 13
+        static_assert(sizeof(U) == 0, "Unsupported type in smesh::mpi_type<ptrdiff_t>()");
       }
     }
   else {
