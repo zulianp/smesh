@@ -1,6 +1,7 @@
 #include "smesh_path.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -151,6 +152,18 @@ bool Path::make_dir(const int permissions) const {
   return result == 0;
 #endif
 }
+
+bool Path::rename_to(const Path &to) const {
+#ifdef WIN32
+  std::error_code ec;
+  std::filesystem::rename(path_, to.path_, ec);
+  return !ec;
+#else
+  return std::rename(path_.c_str(), to.path_.c_str()) == 0;
+#endif
+}
+
+bool Path::remove() const { return std::remove(path_.c_str()) == 0; }
 
 PathIterator::DirHandle::DirHandle(const std::string_view &path) {
   dir = opendir(path.data());
