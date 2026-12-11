@@ -5585,24 +5585,9 @@ static int convert_side_children(const ConvertSideKind kind, const int lfi,
     }
     return 4;
   }
-  case kConvertSideWedge6Tet4: {
-    static const ConvertSideChild k_child[5][2] = {
-        {{0, 0}, {1, 0}},
-        {{1, 3}, {2, 3}},
-        {{0, 2}, {2, 2}},
-        {{0, 3}, {0, 0}},
-        {{1, 1}, {0, 0}},
-    };
-    static const int k_n[5] = {2, 2, 2, 1, 1};
-    if (lfi < 0 || lfi > 4) {
-      return -1;
-    }
-    const int n = k_n[lfi];
-    for (int i = 0; i < n; ++i) {
-      out[i] = k_child[lfi][i];
-    }
-    return n;
-  }
+  case kConvertSideWedge6Tet4:
+    // Depends on the prism's nodes: wedge6_tet4_side_children
+    return -1;
   case kConvertSidePyramid5Tet4: {
     static const ConvertSideChild k_child[5][2] = {
         {{0, 0}, {0, 0}}, {{0, 1}, {0, 0}}, {{1, 1}, {0, 0}},
@@ -5638,6 +5623,54 @@ static int convert_side_children(const ConvertSideKind kind, const int lfi,
   return -1;
 }
 
+/// The tets of prism `parent` (tets parent * 3 + 0, 1, 2) carrying its side `lfi`: the split depends on the prism's
+/// node numbers (wedge6_tet4_split_case), the tets' sides on each side for each case are tabulated once.
+static int wedge6_tet4_side_children(const idx_t *const *const wedges, const ptrdiff_t parent, const int lfi,
+                                     ConvertSideChild *const out) {
+  struct Table {
+    int n[12][5];
+    ConvertSideChild child[12][5][2];
+    Table() {
+      static const int k_wedge_side[5][4] = {
+          {0, 1, 4, 3}, {1, 2, 5, 4}, {2, 0, 3, 5}, {0, 1, 2, -1}, {3, 4, 5, -1}};
+      static const int k_tet_side[4][3] = {{0, 1, 3}, {1, 2, 3}, {0, 3, 2}, {0, 2, 1}};
+      for (int c = 0; c < 12; ++c) {
+        for (int l = 0; l < 5; ++l) {
+          n[c][l] = 0;
+          for (int t = 0; t < 3; ++t) {
+            for (int f = 0; f < 4; ++f) {
+              int on = 0;
+              for (int k = 0; k < 3; ++k) {
+                const int node = wedge6_tet4_local[c][4 * t + k_tet_side[f][k]];
+                for (int j = 0; j < 4; ++j) {
+                  on += k_wedge_side[l][j] == node;
+                }
+              }
+              if (on == 3 && n[c][l] < 2) {
+                child[c][l][n[c][l]++] = {t, f};
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+  static const Table table;
+  if (lfi < 0 || lfi > 4) {
+    return -1;
+  }
+  idx_t w[6];
+  for (int k = 0; k < 6; ++k) {
+    w[k] = wedges[k][parent];
+  }
+  const int c = wedge6_tet4_split_case(w);
+  const int n = table.n[c][lfi];
+  for (int i = 0; i < n; ++i) {
+    out[i] = table.child[c][lfi][i];
+  }
+  return n == (lfi < 3 ? 2 : 1) ? n : -1;
+}
+
 static int fit_converted_element(const ptrdiff_t v, element_idx_t *const out) {
   if (v < 0) {
     return 0;
@@ -5654,7 +5687,7 @@ static int fit_converted_element(const ptrdiff_t v, element_idx_t *const out) {
 }
 
 static std::shared_ptr<Sideset>
-expand_sideset_through_convert(const Mesh &dst, const std::shared_ptr<Sideset> &ss,
+expand_sideset_through_convert(const Mesh &src, const Mesh &dst, const std::shared_ptr<Sideset> &ss,
                                const ConvertSideKind kind, const int factor,
                                const ptrdiff_t n_coarse) {
   const ptrdiff_t n = ss->size();
@@ -5662,12 +5695,17 @@ expand_sideset_through_convert(const Mesh &dst, const std::shared_ptr<Sideset> &
   const i16 *lfi = ss->lfi()->data();
   ptrdiff_t n_out = 0;
   ConvertSideChild child[4];
+  const idx_t *const *const wedges =
+      kind == kConvertSideWedge6Tet4 ? src.elements(ss->block_id())->data() : nullptr;
   for (ptrdiff_t i = 0; i < n; ++i) {
     if (parent[i] < 0 || static_cast<ptrdiff_t>(parent[i]) >= n_coarse) {
       SMESH_ERROR("convert_to: sideset parent out of range\n");
       return nullptr;
     }
-    const int n_child = convert_side_children(kind, lfi[i], child);
+    const int n_child =
+        kind == kConvertSideWedge6Tet4
+            ? wedge6_tet4_side_children(wedges, parent[i], lfi[i], child)
+            : convert_side_children(kind, lfi[i], child);
     if (n_child < 1) {
       SMESH_ERROR("convert_to: sideset face %d is invalid\n", (int)lfi[i]);
       return nullptr;
@@ -5682,7 +5720,10 @@ expand_sideset_through_convert(const Mesh &dst, const std::shared_ptr<Sideset> &
   ptrdiff_t w = 0;
   const ptrdiff_t n_fine = dst.n_elements(ss->block_id());
   for (ptrdiff_t i = 0; i < n; ++i) {
-    const int n_child = convert_side_children(kind, lfi[i], child);
+    const int n_child =
+        kind == kConvertSideWedge6Tet4
+            ? wedge6_tet4_side_children(wedges, parent[i], lfi[i], child)
+            : convert_side_children(kind, lfi[i], child);
     for (int c = 0; c < n_child; ++c) {
       const ptrdiff_t fine =
           static_cast<ptrdiff_t>(parent[i]) * factor + child[c].off;
@@ -5749,7 +5790,7 @@ int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
       }
       mapped = (kind == kConvertSideClone)
                    ? clone_sideset(*dst, ss)
-                   : expand_sideset_through_convert(*dst, ss, kind, factor,
+                   : expand_sideset_through_convert(*src, *dst, ss, kind, factor,
                                                     src->n_elements(bid));
     }
     if (!mapped) {

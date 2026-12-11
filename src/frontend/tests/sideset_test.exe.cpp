@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -1565,6 +1566,100 @@ int test_registered_sideset_remap_from_tags() {
   return SMESH_TEST_SUCCESS;
 }
 
+/// WEDGE6 -> TET4 on prisms numbered at random: the tets are positively oriented and conforming (an interior face
+/// is shared by exactly two tets), and the prisms' skin sideset maps onto the tets' boundary, each face once.
+int test_wedge6_to_tet4_conforming() {
+  auto tri = Mesh::create_tri3_square(Communicator::self(), 4, 3);
+  auto wedge = extrude(tri, 0.5, 2);
+  SMESH_TEST_ASSERT(wedge != nullptr);
+  SMESH_TEST_EQ(wedge->element_type(0), WEDGE6);
+
+  // Renumber the nodes at random, so the prisms' local orders disagree
+  const ptrdiff_t n_nodes = wedge->n_nodes();
+  std::vector<idx_t> perm(n_nodes);
+  for (ptrdiff_t i = 0; i < n_nodes; ++i) {
+    perm[i] = static_cast<idx_t>(i);
+  }
+  std::srand(7);
+  for (ptrdiff_t i = n_nodes - 1; i > 0; --i) {
+    std::swap(perm[i], perm[std::rand() % (i + 1)]);
+  }
+  {
+    geom_t *const *const x = wedge->points()->data();
+    std::vector<geom_t> old(n_nodes);
+    for (int d = 0; d < 3; ++d) {
+      std::copy(x[d], x[d] + n_nodes, old.begin());
+      for (ptrdiff_t i = 0; i < n_nodes; ++i) {
+        x[d][perm[i]] = old[i];
+      }
+    }
+    idx_t *const *const w = wedge->elements(0)->data();
+    for (int k = 0; k < 6; ++k) {
+      for (ptrdiff_t e = 0; e < wedge->n_elements(0); ++e) {
+        w[k][e] = perm[w[k][e]];
+      }
+    }
+  }
+
+  auto skin = skin_sideset(wedge);
+  SMESH_TEST_ASSERT(skin != nullptr);
+  wedge->add_sideset("skin", skin);
+
+  auto tet = convert_to(TET4, wedge);
+  SMESH_TEST_ASSERT(tet != nullptr);
+  SMESH_TEST_EQ(tet->element_type(0), TET4);
+  const ptrdiff_t ne = tet->n_elements(0);
+  SMESH_TEST_EQ(ne, wedge->n_elements(0) * 3);
+
+  static const int k_tet_side[4][3] = {{0, 1, 3}, {1, 2, 3}, {0, 3, 2}, {0, 2, 1}};
+  const idx_t *const *const t = tet->elements(0)->data();
+  const geom_t *const *const x = tet->points()->data();
+  std::map<std::array<idx_t, 3>, int> faces;
+  for (ptrdiff_t e = 0; e < ne; ++e) {
+    double a[3], b[3], c[3];
+    for (int d = 0; d < 3; ++d) {
+      a[d] = x[d][t[1][e]] - x[d][t[0][e]];
+      b[d] = x[d][t[2][e]] - x[d][t[0][e]];
+      c[d] = x[d][t[3][e]] - x[d][t[0][e]];
+    }
+    const double det = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) +
+                       a[2] * (b[0] * c[1] - b[1] * c[0]);
+    SMESH_TEST_ASSERT(det > 0);
+    for (int f = 0; f < 4; ++f) {
+      std::array<idx_t, 3> key = {t[k_tet_side[f][0]][e], t[k_tet_side[f][1]][e], t[k_tet_side[f][2]][e]};
+      std::sort(key.begin(), key.end());
+      ++faces[key];
+    }
+  }
+  std::set<std::array<idx_t, 3>> boundary;
+  for (const auto &kv : faces) {
+    SMESH_TEST_ASSERT(kv.second == 1 || kv.second == 2);
+    if (kv.second == 1) {
+      boundary.insert(kv.first);
+    }
+  }
+
+  std::shared_ptr<Sideset> mapped;
+  for (const auto &kv : tet->sidesets()) {
+    if (kv.first == "skin") {
+      mapped = kv.second;
+    }
+  }
+  SMESH_TEST_ASSERT(mapped != nullptr);
+  SMESH_TEST_EQ(static_cast<size_t>(mapped->size()), boundary.size());
+  std::set<std::array<idx_t, 3>> seen;
+  for (ptrdiff_t i = 0; i < mapped->size(); ++i) {
+    const ptrdiff_t e = mapped->parent()->data()[i];
+    const int f = mapped->lfi()->data()[i];
+    SMESH_TEST_ASSERT(f >= 0 && f < 4);
+    std::array<idx_t, 3> key = {t[k_tet_side[f][0]][e], t[k_tet_side[f][1]][e], t[k_tet_side[f][2]][e]};
+    std::sort(key.begin(), key.end());
+    SMESH_TEST_ASSERT(boundary.count(key) == 1);
+    SMESH_TEST_ASSERT(seen.insert(key).second);
+  }
+  return SMESH_TEST_SUCCESS;
+}
+
 int test_split_mixed_arity_wedge_and_pyramid() {
   auto tri = Mesh::create_tri3_square(Communicator::self(), 2, 2);
   auto wedge = extrude(tri, 1.0, 1);
@@ -1924,6 +2019,7 @@ int main(int argc, char *argv[]) {
   SMESH_RUN_TEST(test_registered_sideset_remap_on_sfc_reorder_checkerboard);
   SMESH_RUN_TEST(test_registered_sideset_remap_from_tags);
   SMESH_RUN_TEST(test_split_mixed_arity_wedge_and_pyramid);
+  SMESH_RUN_TEST(test_wedge6_to_tet4_conforming);
   SMESH_RUN_TEST(test_write_with_xdmf);
   SMESH_RUN_TEST(test_write_with_xdmf_multiblock);
   SMESH_RUN_TEST(test_mesh_edgeset_nodeset_folder_io);
