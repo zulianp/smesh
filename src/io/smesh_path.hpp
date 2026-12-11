@@ -82,6 +82,11 @@ public:
   bool is_dir() const;
   bool exists() const;
   bool make_dir(const int permissions = 0777) const;
+  /// Moves this file or directory to `to`, replacing a file there (atomic on POSIX file systems:
+  /// rename(2)). False on failure.
+  bool rename_to(const Path &to) const;
+  /// Deletes this file or empty directory. False on failure.
+  bool remove() const;
   inline std::string &raw_type() { return path_; }
 };
 
