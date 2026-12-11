@@ -32,6 +32,34 @@ void mesh_tet15_to_4x_hex8(
     const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT tet15_elements,
     idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT hex8_elements);
 
+/// mesh_wedge6_to_3x_tet4's split of one prism (nodes w[0..5]): case 2 m + c, with m the local index of its
+/// smallest node and c the cut of the third quad (0: along v1-v5, 1: along v2-v4, v the prism turned so m is 0).
+/// Its tets are wedge6_tet4_local[case][4 t + k] (local nodes of the prism, t < 3, k < 4).
+template <typename idx_t>
+inline int wedge6_tet4_split_case(const idx_t *const w) {
+  static const int k_turn[6][6] = {{0, 1, 2, 3, 4, 5}, {1, 2, 0, 4, 5, 3},
+                                   {2, 0, 1, 5, 3, 4}, {3, 5, 4, 0, 2, 1},
+                                   {4, 3, 5, 1, 0, 2}, {5, 4, 3, 2, 1, 0}};
+  int m = 0;
+  for (int k = 1; k < 6; ++k) {
+    m = w[k] < w[m] ? k : m;
+  }
+  const int *const v = k_turn[m];
+  const idx_t a = w[v[1]] < w[v[5]] ? w[v[1]] : w[v[5]];
+  const idx_t b = w[v[2]] < w[v[4]] ? w[v[2]] : w[v[4]];
+  return 2 * m + (a < b ? 0 : 1);
+}
+
+// The orientation-preserving turns k_turn[m] applied to the tets of the two cuts,
+// {0,1,2,5} {0,1,5,4} {0,4,5,3} and {0,1,2,4} {0,4,2,5} {0,4,5,3}
+static const int wedge6_tet4_local[12][12] = {
+    {0, 1, 2, 5, 0, 1, 5, 4, 0, 4, 5, 3}, {0, 1, 2, 4, 0, 4, 2, 5, 0, 4, 5, 3},
+    {1, 2, 0, 3, 1, 2, 3, 5, 1, 5, 3, 4}, {1, 2, 0, 5, 1, 5, 0, 3, 1, 5, 3, 4},
+    {2, 0, 1, 4, 2, 0, 4, 3, 2, 3, 4, 5}, {2, 0, 1, 3, 2, 3, 1, 4, 2, 3, 4, 5},
+    {3, 5, 4, 1, 3, 5, 1, 2, 3, 2, 1, 0}, {3, 5, 4, 2, 3, 2, 4, 1, 3, 2, 1, 0},
+    {4, 3, 5, 2, 4, 3, 2, 0, 4, 0, 2, 1}, {4, 3, 5, 0, 4, 0, 5, 2, 4, 0, 2, 1},
+    {5, 4, 3, 0, 5, 4, 0, 1, 5, 1, 0, 2}, {5, 4, 3, 1, 5, 1, 3, 0, 5, 1, 0, 2}};
+
 template <typename idx_t>
 void mesh_wedge6_to_3x_tet4(
     const ptrdiff_t n_elements,
