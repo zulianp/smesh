@@ -53,7 +53,7 @@ template <typename T> T *alloc(const size_t n) {
   T *ptr = nullptr;
   SMESH_CUDA_CHECK(cudaMalloc((void **)&ptr, n * sizeof(T)));
   SMESH_CUDA_CHECK(cudaMemset(ptr, 0, n * sizeof(T)));
-  SMESH_ASSERT(ptr);
+  SMESH_ASSERT(ptr || !n);
   return ptr;
 }
 

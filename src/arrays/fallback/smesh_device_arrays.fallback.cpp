@@ -16,7 +16,7 @@ namespace smesh {
         template <typename T>
         T *alloc(const size_t n) {
             auto ptr = (T *)SMESH_ALLOC(n * sizeof(T));
-            SMESH_ASSERT(ptr);
+            SMESH_ASSERT(ptr || !n);
             memset(ptr, 0, n * sizeof(T));
 
             return ptr;
