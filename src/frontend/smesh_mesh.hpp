@@ -241,6 +241,8 @@ public:
     SharedBuffer<idx_t *> device_elements_SoA();
     SharedBuffer<idx_t> device_elements_AoS();
     void set_device_elements_SoA(const SharedBuffer<idx_t *> &elements);
+    /// Drops the device copies of the elements, for a change of the host ones in place.
+    void invalidate_device_elements();
 
   private:
     class Impl;
@@ -607,6 +609,13 @@ public:
   std::pair<SharedBuffer<geom_t>, SharedBuffer<geom_t>> compute_bounding_box();
 
   std::shared_ptr<Mesh> clone() const;
+
+  /// Element new_to_old[i] of the block becomes its element i. `sidesets` and the registered
+  /// sidesets and edgesets follow; the graphs and tables built before are dropped. Local to the
+  /// rank: the element mappings of a distributed block are the caller's to move.
+  int reorder_elements(
+      const block_idx_t block_id, const SharedBuffer<element_idx_t> &new_to_old,
+      const std::vector<std::shared_ptr<Sideset>> &sidesets = {});
 
   void reorder_elements_from_tags(
       const block_idx_t block_id, const SharedBuffer<idx_t> &tags,
