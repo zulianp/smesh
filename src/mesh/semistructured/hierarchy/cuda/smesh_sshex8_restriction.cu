@@ -244,7 +244,7 @@ namespace smesh {
         cu_sshex8_hierarchical_prolongation_kernel<From, To><<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(
                 level, nelements, elements, vec_size, from_stride, from, to_stride, to);
 
-        SMESH_DEBUG_SYNCHRONIZE();
+        SMESH_CHECK_LAUNCH(stream);
         return SMESH_SUCCESS;
     }
 
@@ -393,7 +393,7 @@ namespace smesh {
         cu_sshex8_hierarchical_restriction_kernel<From, To, idx_t><<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(
                 level, nelements, elements, element_to_node_incidence_count, vec_size, from_stride, from, to_stride, to);
 
-        SMESH_DEBUG_SYNCHRONIZE();
+        SMESH_CHECK_LAUNCH(stream);
         return SMESH_SUCCESS;
     }
 
@@ -741,7 +741,7 @@ namespace smesh {
                 sshex8_restriction_node_centric_kernel<To, 8, 2, EB>
                         <<<(nelements + EB - 1) / EB, NODE_CENTRIC_BLOCK_SIZE, 0, (cudaStream_t)stream>>>(
                                 nelements, from_elements, from_element_to_node_incidence_count, to_elements, vec_size, from, to);
-                SMESH_DEBUG_SYNCHRONIZE();
+                SMESH_CHECK_LAUNCH(stream);
                 return SMESH_SUCCESS;
             }
         }
@@ -783,7 +783,7 @@ namespace smesh {
                                                                                   to_stride,
                                                                                   to);
 
-        SMESH_DEBUG_SYNCHRONIZE();
+        SMESH_CHECK_LAUNCH(stream);
         return SMESH_SUCCESS;
     }
 

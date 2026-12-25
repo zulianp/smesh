@@ -33,6 +33,24 @@ inline void sfem_cuda_check(cudaError_t code, const char* file, int line, bool a
 #define SMESH_DEBUG_SYNCHRONIZE()
 #endif
 
+/// Ends the job where a launch did not start (its kernel then wrote nothing), unless `stream` is being
+/// captured into a graph: who captures reads the error, which is left for it. Does not wait.
+inline void smesh_check_launch(const cudaStream_t stream, const char* file, int line) {
+    const cudaError_t error = cudaPeekAtLastError();
+    if (error == cudaSuccess) return;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    const cudaError_t       query  = cudaStreamIsCapturing(stream, &status);
+    if (query == cudaErrorStreamCaptureImplicit || (query == cudaSuccess && status != cudaStreamCaptureStatusNone)) return;
+    sfem_cuda_check(error, file, line);
+}
+
+/// After a launch on `stream`: in a debug build waits for it and checks it, otherwise checks that it started.
+#ifndef NDEBUG
+#define SMESH_CHECK_LAUNCH(stream) SMESH_DEBUG_SYNCHRONIZE()
+#else
+#define SMESH_CHECK_LAUNCH(stream) smesh_check_launch(static_cast<cudaStream_t>(stream), __FILE__, __LINE__)
+#endif
+
 // NVTX ranges are NVIDIA's; a HIP build traces nothing on the device timeline.
 #if !defined(SMESH_ENABLE_HIP)
 #define SMESH_ENABLE_NVTX

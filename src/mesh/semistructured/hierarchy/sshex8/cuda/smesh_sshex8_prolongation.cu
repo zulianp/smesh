@@ -360,7 +360,7 @@ int cu_sshex8_prolongate_tpl(
                                                                                                          to_stride,
                                                                                                          to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 

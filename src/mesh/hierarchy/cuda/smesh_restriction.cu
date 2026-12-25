@@ -93,7 +93,7 @@ static int cu_macrotet4_to_tet4_restriction_elemental(
   cu_macrotet4_to_tet4_restriction_elemental_kernel<From, To, idx_t><<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(
           nelements, elements, element_to_node_incidence_count, vec_size, from_stride, from, to_stride, to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 

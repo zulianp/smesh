@@ -76,7 +76,7 @@ static int cu_tet4_to_macrotet4_prolongation_tpl(
   cu_tet4_to_macrotet4_prolongation_kernel<From, To, idx_t><<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(
           coarse_nnodes, coarse_rowptr, coarse_colidx, fine_node_map, vec_size, from, to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 
@@ -205,7 +205,7 @@ static int cu_macrotet4_to_tet4_prolongation_elemental_tpl(
   cu_macrotet4_to_tet4_prolongation_elemental_kernel<From, To, idx_t>
           <<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(nelements, elements, vec_size, from_stride, from, to_stride, to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 

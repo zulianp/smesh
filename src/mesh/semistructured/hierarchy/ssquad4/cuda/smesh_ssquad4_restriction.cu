@@ -101,7 +101,7 @@ static int cu_ssquad4_hierarchical_restriction_tpl(
   cu_ssquad4_hierarchical_restriction_kernel<From, To><<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(
           level, nelements, stride, elements, element_to_node_incidence_count, vec_size, from_stride, from, to_stride, to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 
@@ -235,7 +235,7 @@ static int cu_ssquad4_hierarchical_restriction_SoA_tpl(
   cu_ssquad4_hierarchical_restriction_SoA_kernel<From, To><<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(
           level, nelements, elements, element_to_node_incidence_count, vec_size, from_stride, from, to_stride, to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 
@@ -588,7 +588,7 @@ int cu_ssquad4_restrict_tpl(
                                                                             to_stride,
                                                                             to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 

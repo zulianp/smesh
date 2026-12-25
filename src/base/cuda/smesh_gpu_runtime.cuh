@@ -38,6 +38,12 @@
 #define cudaStream_t hipStream_t
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaDeviceSynchronize hipDeviceSynchronize
+#define cudaStreamCaptureStatus hipStreamCaptureStatus
+#define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
+#define cudaErrorStreamCaptureImplicit hipErrorStreamCaptureImplicit
+#if !defined(__HIP_PLATFORM_SPIRV__)
+#define cudaStreamIsCapturing hipStreamIsCapturing
+#endif
 #define cudaGetDevice hipGetDevice
 #define cudaSetDevice hipSetDevice
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
