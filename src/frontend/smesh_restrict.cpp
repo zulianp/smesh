@@ -46,54 +46,6 @@ namespace smesh {
     }
 #endif
 
-    static bool ss_has_hex_and_tet(const Mesh &mesh) {
-        bool has_hex = false;
-        bool has_tet = false;
-        for (size_t b = 0; b < mesh.n_blocks(); ++b) {
-            const auto fam = ss_block_family(mesh, b);
-            has_hex |= fam == HEX8;
-            has_tet |= fam == TET4;
-        }
-        return has_hex && has_tet;
-    }
-
-    static void add_block_incidence(const Mesh::Block &block, const ptrdiff_t nelements, uint16_t *const buff) {
-        if (nelements == 0) {
-            return;
-        }
-        const int     nxe      = block.n_nodes_per_element();
-        idx_t **const elements = block.elements()->data();
-        for (int d = 0; d < nxe; d++) {
-            for (ptrdiff_t i = 0; i < nelements; ++i) {
-                buff[elements[d][i]]++;
-            }
-        }
-    }
-
-    static void mark_family_nodes(const Mesh &mesh, const ElemType family, std::vector<char> &mask) {
-        mask.assign((size_t)mesh.n_nodes(), 0);
-        for (size_t b = 0; b < mesh.n_blocks(); ++b) {
-            if (ss_block_family(mesh, b) != family) {
-                continue;
-            }
-            auto            block = mesh.block(b);
-            const ptrdiff_t ne    = block->n_elements();
-            if (ne == 0) {
-                continue;
-            }
-            const int     nxe      = block->n_nodes_per_element();
-            idx_t **const elements = block->elements()->data();
-            for (int d = 0; d < nxe; d++) {
-                for (ptrdiff_t e = 0; e < ne; ++e) {
-                    const idx_t n = elements[d][e];
-                    if (n >= 0 && (size_t)n < mask.size()) {
-                        mask[(size_t)n] = 1;
-                    }
-                }
-            }
-        }
-    }
-
     static void assert_supported_ss_restrict_meshes(const Mesh &from_mesh, const Mesh &to_mesh) {
         bool has_hex  = false;
         bool has_tet  = false;
@@ -138,12 +90,6 @@ namespace smesh {
         std::shared_ptr<Mesh>     to_mesh;
         ExecutionSpace            es;
         SharedBuffer<uint16_t>    element_to_node_incidence_count;
-        SharedBuffer<uint16_t>    hex_incidence;
-        SharedBuffer<uint16_t>    tet_incidence;
-        SharedBuffer<T>           tet_to_work;
-        std::vector<char>         hex_nodes_coarse;
-        std::vector<char>         tet_nodes_coarse;
-        bool                      mixed_hex_tet{false};
         int                       block_size;
         std::shared_ptr<Exchange> from_exchange;
         std::shared_ptr<Exchange> to_exchange;
@@ -216,44 +162,6 @@ namespace smesh {
             }
             if (is_mpi_distributed(to_mesh)) {
                 to_exchange = Exchange::create_nodal(to_mesh, Exchange::ExchangeScope::GhostsAndAura);
-            }
-
-            mixed_hex_tet = from_ss && ss_has_hex_and_tet(*from_mesh);
-            if (mixed_hex_tet) {
-                const bool mpi_from = is_mpi_distributed(from_mesh);
-                auto       fill_family_incidence = [&](const ElemType family) {
-                    auto buf  = create_host_buffer<uint16_t>(from_mesh->n_nodes());
-                    auto buff = buf->data();
-                    for (size_t b = 0; b < from_mesh->n_blocks(); ++b) {
-                        if (ss_block_family(*from_mesh, b) != family) {
-                            continue;
-                        }
-                        auto            block = from_mesh->block(b);
-                        const ptrdiff_t ne    = mpi_from ? block->n_elements_owned() : block->n_elements();
-                        add_block_incidence(*block, ne, buff);
-                    }
-                    if (mpi_from && from_exchange) {
-                        const ptrdiff_t nn  = from_mesh->n_nodes();
-                        auto            cnt = create_host_buffer<i32>(nn);
-                        for (ptrdiff_t i = 0; i < nn; ++i) {
-                            cnt->data()[i] = static_cast<i32>(buff[i]);
-                        }
-                        if (from_exchange->scatter_add(cnt->data()) != SMESH_SUCCESS ||
-                            from_exchange->gather(cnt->data()) != SMESH_SUCCESS) {
-                            SMESH_ERROR("Restrict: mixed-family incidence scatter-add/gather failed\n");
-                        }
-                        for (ptrdiff_t i = 0; i < nn; ++i) {
-                            const i32 v = cnt->data()[i];
-                            buff[i]     = static_cast<uint16_t>(std::min<i32>(v, 65535));
-                        }
-                    }
-                    return buf;
-                };
-                hex_incidence = fill_family_incidence(HEX8);
-                tet_incidence = fill_family_incidence(TET4);
-                mark_family_nodes(*to_mesh, HEX8, hex_nodes_coarse);
-                mark_family_nodes(*to_mesh, TET4, tet_nodes_coarse);
-                tet_to_work = create_host_buffer<T>((ptrdiff_t)to_mesh->n_nodes() * (ptrdiff_t)block_size);
             }
 
 #ifdef SMESH_ENABLE_CUDA
@@ -443,74 +351,6 @@ namespace smesh {
                         const int from_level = semistructured_level(*from_mesh);
                         const int to_level   = semistructured_level(*to_mesh);
                         const int bs         = block_size;
-
-                        auto restrict_family = [&](const ElemType family, const uint16_t *const count, T *const out) {
-                            int err = SMESH_SUCCESS;
-                            for (size_t b = 0; b < from_mesh->n_blocks(); ++b) {
-                                if (ss_block_family(*from_mesh, b) != family) {
-                                    continue;
-                                }
-                                auto            from_b = from_mesh->block(b);
-                                auto            to_b   = to_mesh->block(b);
-                                const ptrdiff_t ne     = is_mpi_distributed(from_mesh) ? from_b->n_elements_owned()
-                                                                                       : from_b->n_elements();
-                                if (ne == 0) {
-                                    continue;
-                                }
-                                if (family == HEX8) {
-                                    err |= sshex8_restrict_team(ne,
-                                                           from_level,
-                                                           1,
-                                                           from_b->elements()->data(),
-                                                           count,
-                                                           to_level,
-                                                           1,
-                                                           to_b->elements()->data(),
-                                                           bs,
-                                                           from,
-                                                           out);
-                                } else {
-                                    err |= sstet4_restrict_team(ne,
-                                                           from_level,
-                                                           1,
-                                                           from_b->elements()->data(),
-                                                           count,
-                                                           to_level,
-                                                           1,
-                                                           to_b->elements()->data(),
-                                                           bs,
-                                                           from,
-                                                           out);
-                                }
-                            }
-                            return err;
-                        };
-
-                        if (mixed_hex_tet) {
-                            auto            tet_out = tet_to_work->data();
-                            const ptrdiff_t nn      = to_mesh->n_nodes();
-                            const ptrdiff_t n_out   = nn * (ptrdiff_t)bs;
-#pragma omp for schedule(static)
-                            for (ptrdiff_t i = 0; i < n_out; ++i) {
-                                tet_out[i] = 0;
-                            }
-                            int err = restrict_family(HEX8, hex_incidence->data(), to);
-                            err |= restrict_family(TET4, tet_incidence->data(), tet_out);
-#pragma omp for schedule(static)
-                            for (ptrdiff_t i = 0; i < nn; ++i) {
-                                const bool hx = hex_nodes_coarse[(size_t)i] != 0;
-                                const bool te = tet_nodes_coarse[(size_t)i] != 0;
-                                for (int d = 0; d < bs; ++d) {
-                                    const ptrdiff_t idx = i * (ptrdiff_t)bs + d;
-                                    if (hx && te) {
-                                        to[idx] = (to[idx] + tet_out[idx]) / T(2);
-                                    } else if (te) {
-                                        to[idx] = tet_out[idx];
-                                    }
-                                }
-                            }
-                            return err;
-                        }
 
                         auto count = element_to_node_incidence_count->data();
                         int  err   = SMESH_SUCCESS;

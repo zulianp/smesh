@@ -509,6 +509,10 @@ void Mesh::Block::set_device_elements_SoA(
   impl_->device_elements->adopt_SoA(elements);
 }
 
+void Mesh::Block::invalidate_device_elements() {
+  impl_->device_elements = std::make_shared<smesh::Elements>();
+}
+
 Mesh::Block::Block() : impl_(std::make_unique<Impl>()) {
   impl_->device_elements = std::make_shared<smesh::Elements>();
 }
@@ -659,6 +663,9 @@ public:
     node_to_element_graph = nullptr;
     n2e_block_number = nullptr;
     device_points = std::make_shared<Points>();
+    for (auto &b : blocks) {
+      if (b) b->invalidate_device_elements();
+    }
   }
 
   // Everything derived from the mesh that is indexed or VALUED by element
@@ -682,6 +689,9 @@ public:
     dual_block = nullptr;
     half_face_tables.clear();
     half_face_neighbor_blocks.clear();
+    for (auto &b : blocks) {
+      if (b) b->invalidate_device_elements();
+    }
   }
 
   void clear() {
@@ -5387,6 +5397,38 @@ Mesh::select_elements(const std::function<bool(const geom_t, const geom_t,
   return selected_elements;
 }
 
+int Mesh::reorder_elements(
+    const block_idx_t block_id, const SharedBuffer<element_idx_t> &new_to_old,
+    const std::vector<std::shared_ptr<Sideset>> &sidesets) {
+  const ptrdiff_t nelems = n_elements(block_id);
+  const element_idx_t *const d_nto = new_to_old->data();
+
+  idx_t **elems = elements(block_id)->data();
+  SMESH_CATCH(mesh_block_reorder(n_nodes_per_element(block_id), nelems, elems,
+                                 d_nto, elems));
+
+  // The cached graphs and tables carry element ids, which this function has
+  // just permuted. They are returned to the next caller in place of a correct
+  // one with nothing to distinguish them, which is the same silent wrongness
+  // the node renumbering above guards against.
+  impl_->invalidate_element_indexed_caches();
+
+  if (sidesets.empty() && impl_->sidesets.empty() && impl_->edgesets.empty()) {
+    return SMESH_SUCCESS;
+  }
+
+  auto old_to_new = create_host_buffer<element_idx_t>((size_t)nelems);
+  element_idx_t *const d_otn = old_to_new->data();
+  for (ptrdiff_t neu = 0; neu < nelems; ++neu) {
+    d_otn[d_nto[neu]] = static_cast<element_idx_t>(neu);
+  }
+  if (!sidesets.empty()) {
+    SMESH_CATCH(remap_sidesets(sidesets, block_id, d_otn, nelems));
+  }
+  SMESH_CATCH(remap_registered_sidesets(block_id, d_otn, nelems, sidesets));
+  return remap_registered_edgesets(block_id, d_otn, nelems);
+}
+
 void Mesh::reorder_elements_from_tags(
     const block_idx_t block_id, const SharedBuffer<idx_t> &tags,
     const std::vector<std::shared_ptr<Sideset>> &sidesets) {
@@ -5416,30 +5458,13 @@ void Mesh::reorder_elements_from_tags(
   }
 
   auto new_to_old = create_host_buffer<element_idx_t>((size_t)nelems);
-  auto old_to_new = create_host_buffer<element_idx_t>((size_t)nelems);
   element_idx_t *d_nto = new_to_old->data();
-  element_idx_t *d_otn = old_to_new->data();
   for (ptrdiff_t i = 0; i < nelems; i++) {
     const ptrdiff_t neu = (ptrdiff_t)d_start[d_tags[i]]++;
     d_nto[neu] = (element_idx_t)i;
-    d_otn[i] = (element_idx_t)neu;
   }
 
-  const int nxe = n_nodes_per_element(block_id);
-  idx_t **elems = elements(block_id)->data();
-  mesh_block_reorder(nxe, nelems, elems, d_nto, elems);
-
-  if (!sidesets.empty()) {
-    remap_sidesets(sidesets, block_id, d_otn, nelems);
-  }
-  remap_registered_sidesets(block_id, d_otn, nelems, sidesets);
-  remap_registered_edgesets(block_id, d_otn, nelems);
-
-  // The cached graphs and tables carry element ids, which this function has
-  // just permuted. They are returned to the next caller in place of a correct
-  // one with nothing to distinguish them, which is the same silent wrongness
-  // the node renumbering above guards against.
-  impl_->invalidate_element_indexed_caches();
+  reorder_elements(block_id, new_to_old, sidesets);
 }
 
 std::shared_ptr<Mesh> Mesh::clone() const {

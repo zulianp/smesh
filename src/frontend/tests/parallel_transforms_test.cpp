@@ -1641,6 +1641,143 @@ static int test_mpi_mesh_edgeset_nodeset_io() {
 #endif
 }
 
+#ifdef SMESH_ENABLE_MPI
+/// Nodes a rank owns without all their elements (its rows of an operator would miss some), and elements
+/// said not to be shared with a node of another rank; summed over the ranks.
+static ptrdiff_t count_incomplete_nodes(const Mesh &mesh) {
+    auto               dist    = mesh.distributed();
+    const ptrdiff_t    n_owned = dist->n_nodes_owned();
+    const large_idx_t *map     = dist->node_mapping()->data();
+    std::vector<int>   everywhere(static_cast<size_t>(dist->n_nodes_global()), 0);
+    std::vector<int>   here(static_cast<size_t>(mesh.n_nodes()), 0);
+    ptrdiff_t          bad = 0;
+    for (size_t b = 0; b < mesh.n_blocks(); ++b) {
+        auto block = mesh.block(b);
+        auto elems = block->elements()->data();
+        for (int d = 0; d < block->n_nodes_per_element(); ++d) {
+            for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
+                const idx_t node = elems[d][e];
+                here[static_cast<size_t>(node)]++;
+                if (e < block->n_elements_owned()) everywhere[static_cast<size_t>(map[node])]++;
+                if (e < block->n_elements_owned_not_shared()) bad += node >= n_owned;
+            }
+        }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, everywhere.data(), static_cast<int>(everywhere.size()), MPI_INT, MPI_SUM, mesh.comm()->get());
+    for (ptrdiff_t i = 0; i < n_owned; ++i) {
+        bad += here[static_cast<size_t>(i)] != everywhere[static_cast<size_t>(map[i])];
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &bad, 1, mpi_type<ptrdiff_t>(), MPI_SUM, mesh.comm()->get());
+    return bad;
+}
+
+/// The blocks' elements in the order of the file, or in an order without locality; `split`: one block in
+/// two, so that the elements' numbers do not grow with the ranks.
+static std::shared_ptr<Mesh> arranged(const std::shared_ptr<Mesh> &mesh, const bool scattered, const bool split) {
+    std::vector<std::shared_ptr<Mesh::Block>> blocks;
+    for (auto &src : mesh->blocks()) {
+        const ptrdiff_t        n = src->n_elements();
+        std::vector<ptrdiff_t> order(static_cast<size_t>(n));
+        for (ptrdiff_t e = 0; e < n; ++e) order[static_cast<size_t>(e)] = e;
+        if (scattered) {
+            unsigned state = 1;
+            for (ptrdiff_t e = n - 1; e > 0; --e) {
+                state = state * 1664525u + 1013904223u;
+                std::swap(order[static_cast<size_t>(e)], order[static_cast<size_t>((state >> 8) % static_cast<unsigned>(e + 1))]);
+            }
+        }
+        const ptrdiff_t cut[3] = {0, split ? n / 2 : n, n};
+        for (int part = 0; part < (split ? 2 : 1); ++part) {
+            const ptrdiff_t m     = cut[part + 1] - cut[part];
+            auto            elems = create_host_buffer<idx_t>(static_cast<size_t>(src->n_nodes_per_element()), static_cast<size_t>(m));
+            for (int d = 0; d < src->n_nodes_per_element(); ++d) {
+                for (ptrdiff_t e = 0; e < m; ++e) {
+                    elems->data()[d][e] = src->elements()->data()[d][order[static_cast<size_t>(cut[part] + e)]];
+                }
+            }
+            blocks.push_back(std::make_shared<Mesh::Block>(src->name() + std::to_string(part), src->element_type(), elems));
+        }
+    }
+    return std::make_shared<Mesh>(Communicator::self(), blocks, mesh->points());
+}
+#endif
+
+/// The new nodes on edges and faces belong to a rank with all their elements, whatever the order of the
+/// elements and however they are split into blocks.
+static int test_mpi_owned_nodes_are_complete() {
+#ifndef SMESH_ENABLE_MPI
+    return SMESH_TEST_SUCCESS;
+#else
+    auto comm = Communicator::world();
+    if (comm->size() < 2) {
+        return SMESH_TEST_SUCCESS;
+    }
+    using Transform = std::pair<std::string, std::function<std::shared_ptr<Mesh>(const std::shared_ptr<Mesh> &)>>;
+    using Source    = std::pair<std::string, std::function<std::shared_ptr<Mesh>()>>;
+
+    auto      self  = Communicator::self();
+    Transform ss2   = {"semistructured level 2", [](const std::shared_ptr<Mesh> &m) { return to_semistructured(2, m); }};
+    Transform ss4   = {"semistructured level 4", [](const std::shared_ptr<Mesh> &m) { return to_semistructured(4, m, true, false); }};
+    Transform finer = {"refined", [](const std::shared_ptr<Mesh> &m) { return refine(m, 1); }};
+    auto      higher = [](const ElemType type) {
+        return Transform{type_to_string(type), [type](const std::shared_ptr<Mesh> &m) { return promote_to(type, m); }};
+    };
+    Transform tets = {"HEX8 to TET4", [](const std::shared_ptr<Mesh> &m) { return convert_to(TET4, m); }};
+
+    const std::vector<std::pair<Source, std::vector<Transform>>> cases = {
+            {{"HEX8", [&] { return Mesh::create_hex8_cube(self, 6, 5, 4); }}, {ss2, ss4, finer, higher(HEX27), tets}},
+            {{"TET4", [&] { return Mesh::create_tet4_cube(self, 4, 3, 3); }}, {ss2, ss4, finer, higher(TET10), higher(TET15)}},
+            {{"TRI3", [&] { return create_tri3_square_3d(8, 7); }}, {finer, higher(TRI6)}},
+            {{"QUAD4", [&] { return create_quad4_square_3d(8, 7); }}, {ss2, ss4, finer, higher(QUAD9)}},
+            {{"WEDGE6", [&] { return extrude(create_tri3_square_3d(5, 4), 1.0, 3); }}, {ss2, ss4, finer}},
+            {{"hex-dominant", [&] { return repeat_mesh_components(Mesh::create_hex_dominant_serial(self), 8); }}, {ss2, ss4, finer}}};
+
+    int token = 0;
+    if (comm->rank() == 0) {
+        token = static_cast<int>(std::time(nullptr)) + 7919;
+    }
+    comm->broadcast(&token, 1, 0);
+
+    int failures = 0, id = 0;
+    for (const auto &c : cases) {
+        for (const bool split : {false, true}) {
+            for (const bool scattered : {false, true}) {
+                const Path path = make_tmp_path(("smesh_mpi_complete_" + std::to_string(id++)).c_str(), token);
+                if (comm->rank() == 0) {
+                    std::filesystem::remove_all(path.to_string());
+                    SMESH_TEST_ASSERT(arranged(c.first.second(), scattered, split)->write(path) == SMESH_SUCCESS);
+                }
+                comm->barrier();
+                auto mesh = Mesh::create_from_file(comm, path);
+                SMESH_TEST_ASSERT(mesh != nullptr);
+                SMESH_TEST_EQ(count_incomplete_nodes(*mesh), ptrdiff_t(0));
+                for (const auto &t : c.second) {
+                    auto out = t.second(mesh);
+                    SMESH_TEST_ASSERT(out != nullptr);
+                    SMESH_TEST_EQ(check_owned_gids_unique(*out), SMESH_TEST_SUCCESS);
+                    const ptrdiff_t n = count_incomplete_nodes(*out);
+                    failures += n != 0;
+                    if (n != 0 && comm->rank() == 0) {
+                        std::printf("%s%s%s, %s: %ld nodes without all their elements\n",
+                                    c.first.first.c_str(),
+                                    split ? " in split blocks" : "",
+                                    scattered ? ", scattered" : "",
+                                    t.first.c_str(),
+                                    static_cast<long>(n));
+                    }
+                }
+                comm->barrier();
+                if (comm->rank() == 0) {
+                    std::filesystem::remove_all(path.to_string());
+                }
+            }
+        }
+    }
+    SMESH_TEST_EQ(failures, 0);
+    return SMESH_TEST_SUCCESS;
+#endif
+}
+
 int main(int argc, char **argv) {
     SMESH_UNIT_TEST_INIT(argc, argv);
     SMESH_RUN_TEST(test_serial_trishell3_refine);
@@ -1670,6 +1807,7 @@ int main(int argc, char **argv) {
     SMESH_RUN_TEST(test_mpi_mesh_sideset_io);
     SMESH_RUN_TEST(test_mpi_mesh_edgeset_nodeset_io);
     SMESH_RUN_TEST(test_mpi_write_with_xdmf);
+    SMESH_RUN_TEST(test_mpi_owned_nodes_are_complete);
     SMESH_UNIT_TEST_FINALIZE();
     return SMESH_UNIT_TEST_ERR();
 }
