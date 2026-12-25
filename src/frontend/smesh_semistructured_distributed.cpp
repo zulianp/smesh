@@ -971,7 +971,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
                         edge_keys[ie * 4 + 1] = gc[d2];
                         edge_keys[ie * 4 + 2] = k_key_pad;
                         edge_keys[ie * 4 + 3] = k_key_pad;
-                        edge_aux[ie]          = owned_pref_rank_aux(from_owned, rank, size);
+                        edge_aux[ie]          = ownership_claim(from_owned, coarse_owner[lc[d1]] == rank || coarse_owner[lc[d2]] == rank, rank, size);
                         edge_loc[ie]          = lc[d1];
                         ie++;
                     }
@@ -982,7 +982,9 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
                     large_idx_t fk[4] = {k_key_pad, k_key_pad, k_key_pad, k_key_pad};
                     idx_t       loc_min = lc[lst(f, 0)];
                     large_idx_t gmin    = gc[lst(f, 0)];
+                    int         owns_corner = 0;
                     for (int i = 0; i < nnxs; ++i) {
+                        owns_corner |= coarse_owner[lc[lst(f, i)]] == rank;
                         fk[i] = gc[lst(f, i)];
                         if (gc[lst(f, i)] < gmin) {
                             gmin    = gc[lst(f, i)];
@@ -994,7 +996,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
                     face_keys[iff * 4 + 1] = fk[1];
                     face_keys[iff * 4 + 2] = fk[2];
                     face_keys[iff * 4 + 3] = fk[3];
-                    face_aux[iff]          = owned_pref_eid_aux(from_owned, element_gid(*block, eid_base[b], e), n_elem_global);
+                    face_aux[iff]          = ownership_claim(from_owned, owns_corner, rank, size);
                     face_loc[iff]          = loc_min;
                     iff++;
                 }

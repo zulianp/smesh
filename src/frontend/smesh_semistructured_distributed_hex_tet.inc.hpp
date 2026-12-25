@@ -13,7 +13,6 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_tet(const int           
     const int          rank            = comm->rank();
     const int          size            = comm->size();
     const ptrdiff_t    n_coarse_global = dist->n_nodes_global();
-    const ptrdiff_t    n_elem_global   = dist->n_elements_global();
     const large_idx_t *coarse_nmap     = dist->node_mapping()->data();
     const int         *coarse_owner    = dist->node_owner()->data();
     const ptrdiff_t    n_coarse_local  = dist->n_nodes_local();
@@ -68,7 +67,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_tet(const int           
     }
     const ptrdiff_t n_hex_elem_global = (ptrdiff_t)hex_acc;
     const ptrdiff_t n_tet_elem_global = (ptrdiff_t)tet_acc;
-    SMESH_ASSERT(n_hex_elem_global + n_tet_elem_global == n_elem_global);
+    SMESH_ASSERT(n_hex_elem_global + n_tet_elem_global == dist->n_elements_global());
 
     ptrdiff_t           *n_e        = (ptrdiff_t *)SMESH_ALLOC((size_t)n_blocks * sizeof(ptrdiff_t));
     const idx_t *const **coarse_soa = (const idx_t *const **)SMESH_ALLOC((size_t)n_blocks * sizeof(const idx_t *const *));
@@ -214,7 +213,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_tet(const int           
                         edge_keys[ie * 4 + 1] = gc[d2];
                         edge_keys[ie * 4 + 2] = k_key_pad;
                         edge_keys[ie * 4 + 3] = k_key_pad;
-                        edge_aux[ie]          = owned_pref_rank_aux(from_owned, rank, size);
+                        edge_aux[ie]          = ownership_claim(from_owned, coarse_owner[lc[d1]] == rank || coarse_owner[lc[d2]] == rank, rank, size);
                         edge_loc[ie]          = lc[d1];
                         ie++;
                     }
@@ -225,7 +224,9 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_tet(const int           
                     large_idx_t fk[4] = {k_key_pad, k_key_pad, k_key_pad, k_key_pad};
                     idx_t       loc_min = lc[lst(f, 0)];
                     large_idx_t gmin    = gc[lst(f, 0)];
+                    int         owns_corner = 0;
                     for (int i = 0; i < nnxs; ++i) {
+                        owns_corner |= coarse_owner[lc[lst(f, i)]] == rank;
                         fk[i] = gc[lst(f, i)];
                         if (gc[lst(f, i)] < gmin) {
                             gmin    = gc[lst(f, i)];
@@ -237,7 +238,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_tet(const int           
                     hex_face_keys[ihf * 4 + 1] = fk[1];
                     hex_face_keys[ihf * 4 + 2] = fk[2];
                     hex_face_keys[ihf * 4 + 3] = fk[3];
-                    hex_face_aux[ihf]          = owned_pref_eid_aux(from_owned, element_gid(*block, hex_concat0[b], e), n_elem_global);
+                    hex_face_aux[ihf]          = ownership_claim(from_owned, owns_corner, rank, size);
                     hex_face_loc[ihf]          = loc_min;
                     ihf++;
                 }
@@ -246,7 +247,9 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_tet(const int           
                     large_idx_t fk[4] = {k_key_pad, k_key_pad, k_key_pad, k_key_pad};
                     idx_t       loc_min = lc[lst(f, 0)];
                     large_idx_t gmin    = gc[lst(f, 0)];
+                    int         owns_corner = 0;
                     for (int i = 0; i < nnxs; ++i) {
+                        owns_corner |= coarse_owner[lc[lst(f, i)]] == rank;
                         fk[i] = gc[lst(f, i)];
                         if (gc[lst(f, i)] < gmin) {
                             gmin    = gc[lst(f, i)];
@@ -258,7 +261,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_tet(const int           
                     tet_face_keys[itf * 4 + 1] = fk[1];
                     tet_face_keys[itf * 4 + 2] = fk[2];
                     tet_face_keys[itf * 4 + 3] = fk[3];
-                    tet_face_aux[itf]          = owned_pref_eid_aux(from_owned, element_gid(*block, tet_concat0[b], e), n_elem_global);
+                    tet_face_aux[itf]          = ownership_claim(from_owned, owns_corner, rank, size);
                     tet_face_loc[itf]          = loc_min;
                     itf++;
                 }

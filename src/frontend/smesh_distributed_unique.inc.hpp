@@ -5,18 +5,18 @@
 constexpr i64 k_alltoall_chunk = static_cast<i64>(1) << 20;
 constexpr large_idx_t k_key_pad = static_cast<large_idx_t>(-1);
 
-/// unique_tuples / unique_by_id pick the min aux incidence as owner. Aura-only
-/// hits on a low rank must not win over owned-element hits on another rank.
-static large_idx_t owned_pref_rank_aux(const int from_owned, const int rank, const int comm_size) {
-    return from_owned ? (large_idx_t)rank : (large_idx_t)rank + (large_idx_t)comm_size;
+/// What a rank with an edge, a face or a cell among its elements offers as the owner of the nodes inside it.
+/// The owner must have every element there, or its rows miss some. A rank that owns a corner does: its aura
+/// is the elements at its nodes. So does the only rank with elements of its own there. unique_tuples picks
+/// the lowest rank with both an own element and a corner, then one with a corner.
+static large_idx_t ownership_claim(const int from_owned, const int owns_corner, const int rank, const int comm_size) {
+    const int order = owns_corner ? (from_owned ? 0 : 1) : (from_owned ? 2 : 3);
+    return (large_idx_t)rank + (large_idx_t)order * (large_idx_t)comm_size;
 }
+
+static int claim_has_own_element(const large_idx_t claim, const int comm_size) { return (claim / (large_idx_t)comm_size) % 2 == 0; }
 
 #if !defined(SMESH_DISTRIBUTED_UNIQUE_MINIMAL)
-/// WARNING: unused in mesh_transforms_distributed (SS unique-map only).
-static large_idx_t owned_pref_eid_aux(const int from_owned, const large_idx_t eid, const ptrdiff_t n_elem_global) {
-    return from_owned ? eid : eid + (large_idx_t)n_elem_global;
-}
-
 /// WARNING: unused in mesh_transforms_distributed (SS unique-map only).
 static void sort4(large_idx_t *v, const int n) {
     for (int i = 1; i < n; ++i) {
@@ -44,6 +44,7 @@ static int node_bucket(const int rank, const int owner, const int shared, const 
 }
 
 /// Send tuples to rank_owner(n_space, key[0]). Unique per CRS row (short linear scan).
+/// aux: ownership_claim, once per rank and key.
 static int unique_tuples(MPI_Comm               comm,
                          const ptrdiff_t        n_space,
                          const ptrdiff_t        n_req,
@@ -143,6 +144,8 @@ static int unique_tuples(MPI_Comm               comm,
     int         *uniq_owner  = (int *)SMESH_ALLOC((size_t)n_recv * sizeof(int));
     int         *uniq_first  = (int *)SMESH_ALLOC((size_t)n_recv * sizeof(int));
     int         *uniq_shared = (int *)SMESH_CALLOC((size_t)n_recv, sizeof(int));
+    int         *uniq_n_own  = (int *)SMESH_CALLOC((size_t)n_recv, sizeof(int));
+    int         *uniq_own    = (int *)SMESH_ALLOC((size_t)n_recv * sizeof(int));
     ptrdiff_t    n_unique_local = 0;
 
     for (ptrdiff_t a = 0; a < n_owned_space; ++a) {
@@ -180,6 +183,15 @@ static int unique_tuples(MPI_Comm               comm,
                 }
                 uniq_of[i] = found;
             }
+            if (claim_has_own_element(ax, size)) {
+                uniq_n_own[uniq_of[i]]++;
+                uniq_own[uniq_of[i]] = src;
+            }
+        }
+    }
+    for (ptrdiff_t u = 0; u < n_unique_local; ++u) {
+        if (uniq_n_own[u] == 1) {
+            uniq_owner[u] = uniq_own[u];
         }
     }
 
@@ -264,6 +276,8 @@ static int unique_tuples(MPI_Comm               comm,
     SMESH_FREE(uniq_owner);
     SMESH_FREE(uniq_first);
     SMESH_FREE(uniq_shared);
+    SMESH_FREE(uniq_n_own);
+    SMESH_FREE(uniq_own);
     SMESH_FREE(uniq_gid);
     SMESH_FREE(reply_send);
     SMESH_FREE(reply_recv);
@@ -349,7 +363,7 @@ static int local_unique_by_index(const ptrdiff_t        n_inc,
     return SMESH_SUCCESS;
 }
 
-/// Dense ids: gid = id. Owner/shared via rank_owner(n_space, id) SoA slots.
+/// Dense ids: gid = id. Owner/shared via rank_owner(n_space, id) SoA slots. The owner has the lowest aux.
 #if !defined(SMESH_DISTRIBUTED_UNIQUE_MINIMAL)
 /// WARNING: unused in mesh_transforms_distributed (SS unique-map only).
 static int unique_by_id(MPI_Comm           comm,

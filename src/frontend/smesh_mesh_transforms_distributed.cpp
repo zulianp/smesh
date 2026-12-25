@@ -228,7 +228,7 @@ static std::shared_ptr<Mesh> refine_edges_once(const std::shared_ptr<Mesh> &mesh
                 edge_keys[ie * 4 + 1] = gc[b2];
                 edge_keys[ie * 4 + 2] = k_key_pad;
                 edge_keys[ie * 4 + 3] = k_key_pad;
-                edge_aux[ie]          = owned_pref_rank_aux(from_owned, rank, size);
+                edge_aux[ie]          = ownership_claim(from_owned, coarse_owner[lc[a]] == rank || coarse_owner[lc[b2]] == rank, rank, size);
                 edge_loc[ie]          = lc[a];
                 edge_a[ie]            = lc[a];
                 edge_b[ie]            = lc[b2];
@@ -578,7 +578,7 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
                     edge_keys[ie * 4 + 1] = gc[b2];
                     edge_keys[ie * 4 + 2] = k_key_pad;
                     edge_keys[ie * 4 + 3] = k_key_pad;
-                    edge_aux[ie]          = owned_pref_rank_aux(from_owned, rank, size);
+                    edge_aux[ie]          = ownership_claim(from_owned, coarse_owner[lc[a]] == rank || coarse_owner[lc[b2]] == rank, rank, size);
                     edge_loc[ie]          = lc[a];
                     edge_a[ie]            = lc[a];
                     edge_b[ie]            = lc[b2];
@@ -684,7 +684,11 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
                     face_keys[iff * 4 + 1] = g[1];
                     face_keys[iff * 4 + 2] = g[2];
                     face_keys[iff * 4 + 3] = k_key_pad;
-                    face_aux[iff]          = owned_pref_rank_aux(from_owned, rank, size);
+                    face_aux[iff]          = ownership_claim(
+                            from_owned,
+                            coarse_owner[l[0]] == rank || coarse_owner[l[1]] == rank || coarse_owner[l[2]] == rank,
+                            rank,
+                            size);
                     face_loc[iff]          = l[0];
                     iff++;
                 }
@@ -775,10 +779,10 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
                 const int         from_owned = e < n_owned ? 1 : 0;
                 const large_idx_t egid       = local_elem_gid(*block, e);
                 extra_keys[ix * 4 + 0]       = egid;
-                extra_keys[ix * 4 + 1]       = k_key_pad;
+                extra_keys[ix * 4 + 1]       = (large_idx_t)b;  // a file's blocks are numbered from 0 each
                 extra_keys[ix * 4 + 2]       = k_key_pad;
                 extra_keys[ix * 4 + 3]       = k_key_pad;
-                extra_aux[ix]                = owned_pref_rank_aux(from_owned, rank, size);
+                extra_aux[ix]                = ownership_claim(from_owned, 0, rank, size);
                 extra_loc[ix]                = (idx_t)ix;
                 for (int d = 0; d < n_macro; ++d) {
                     extra_c[ix * (ptrdiff_t)n_macro + d] = soa[d][e];
@@ -1866,11 +1870,15 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
                     face_corners[iface * 4 + k] = l[k];
                 }
                 sort4_by_gid(g, l);
+                int owns_corner = 0;
+                for (int k = 0; k < 4; ++k) {
+                    owns_corner |= coarse_owner[l[k]] == rank;
+                }
                 face_keys[iface * 4 + 0] = g[0];
                 face_keys[iface * 4 + 1] = g[1];
                 face_keys[iface * 4 + 2] = g[2];
                 face_keys[iface * 4 + 3] = g[3];
-                face_aux[iface]          = owned_pref_rank_aux(from_owned, rank, size);
+                face_aux[iface]          = ownership_claim(from_owned, owns_corner, rank, size);
                 face_loc[iface]          = l[0];
                 ++iface;
             }
@@ -1878,7 +1886,7 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
             cell_keys[icell * 4 + 1] = (large_idx_t)b;
             cell_keys[icell * 4 + 2] = k_key_pad;
             cell_keys[icell * 4 + 3] = k_key_pad;
-            cell_aux[icell]          = owned_pref_rank_aux(from_owned, rank, size);
+            cell_aux[icell]          = ownership_claim(from_owned, 0, rank, size);
             cell_loc[icell]          = corner[0];
             for (int d = 0; d < 8; ++d) {
                 cell_corners[icell * 8 + d] = corner[d];
