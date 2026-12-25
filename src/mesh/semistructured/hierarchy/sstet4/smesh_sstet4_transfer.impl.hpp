@@ -7,8 +7,6 @@
 namespace smesh {
 namespace sstet4_transfer {
 
-    static SMESH_INLINE bool is_power_of_two(const int x) { return x > 0 && (x & (x - 1)) == 0; }
-
     static SMESH_INLINE void fill_lattice_coords(const int L, int *const x, int *const y, int *const z) {
         for (int zi = 0; zi <= L; ++zi) {
             for (int yi = 0; yi <= L - zi; ++yi) {
@@ -22,205 +20,39 @@ namespace sstet4_transfer {
         }
     }
 
-    static SMESH_INLINE void midpoint(const int *const a, const int *const b, int *const m) {
-        m[0] = (a[0] + b[0]) / 2;
-        m[1] = (a[1] + b[1]) / 2;
-        m[2] = (a[2] + b[2]) / 2;
-    }
-
-    template <typename Func>
-    static SMESH_INLINE void for_each_red_microtet_rec(const int global_L,
-                                                       const int edge_L,
-                                                       const int *const p0,
-                                                       const int *const p1,
-                                                       const int *const p2,
-                                                       const int *const p3,
-                                                       Func &func) {
-        if (edge_L == 1) {
-            int ev[4] = {sstet4_lidx(global_L, p0[0], p0[1], p0[2]),
-                         sstet4_lidx(global_L, p1[0], p1[1], p1[2]),
-                         sstet4_lidx(global_L, p2[0], p2[1], p2[2]),
-                         sstet4_lidx(global_L, p3[0], p3[1], p3[2])};
-            func(ev);
-            return;
-        }
-
-        const int half_L = edge_L / 2;
-        int       m01[3], m12[3], m02[3], m03[3], m13[3], m23[3];
-        midpoint(p0, p1, m01);
-        midpoint(p1, p2, m12);
-        midpoint(p0, p2, m02);
-        midpoint(p0, p3, m03);
-        midpoint(p1, p3, m13);
-        midpoint(p2, p3, m23);
-
-        const int *const pts[10] = {p0, p1, p2, p3, m01, m12, m02, m03, m13, m23};
-        static const int pattern[8][4] = {{0, 4, 6, 7},
-                                          {4, 1, 5, 8},
-                                          {6, 5, 2, 9},
-                                          {7, 8, 9, 3},
-                                          {4, 5, 6, 8},
-                                          {7, 4, 6, 8},
-                                          {6, 5, 9, 8},
-                                          {7, 6, 9, 8}};
-
-        for (int e = 0; e < 8; ++e) {
-            for_each_red_microtet_rec(global_L,
-                                      half_L,
-                                      pts[pattern[e][0]],
-                                      pts[pattern[e][1]],
-                                      pts[pattern[e][2]],
-                                      pts[pattern[e][3]],
-                                      func);
-        }
-    }
-
-    template <typename Func>
-    static SMESH_INLINE void for_each_red_microtet(const int L, Func &func) {
-        const int p0[3] = {0, 0, 0};
-        const int p1[3] = {L, 0, 0};
-        const int p2[3] = {0, L, 0};
-        const int p3[3] = {0, 0, L};
-        for_each_red_microtet_rec(L, L, p0, p1, p2, p3, func);
-    }
-
+    /// Calls func(ev) with the four nodes of each of the L^3 micro tetrahedra, positively oriented as the element.
+    ///
+    /// Bey's red refinement (Numer. Math. 85, 2000) in closed form, for every L: the corners 0, 1, 2, 3 go to
+    /// (0, 0, 0), (L, 0, 0), (L, L, 0), (L, L, L), where the lattice is one of unit cubes, each cut in the six
+    /// tetrahedra that go from a corner to the opposite one along the axes, one after the other. The micro
+    /// tetrahedra are translates of these six, of at most three shapes whatever L is, and the cut of L m
+    /// refines that of L.
     template <typename Func>
     static SMESH_INLINE void for_each_microtet(const int L, Func &&func) {
-        int ev[4];
+        // The axes in the order of the path, and whether that is an odd permutation: a mirrored tetrahedron.
+        static const int path[6][4] = {{0, 1, 2, 0}, {0, 2, 1, 1}, {1, 0, 2, 1}, {1, 2, 0, 0}, {2, 0, 1, 0}, {2, 1, 0, 1}};
 
-        if (is_power_of_two(L)) {
-            for_each_red_microtet(L, func);
-            return;
-        }
-
-        const int n = L + 1;
-
-        if (L == 1) {
-            ev[0] = sstet4_lidx(1, 0, 0, 0);
-            ev[1] = sstet4_lidx(1, 1, 0, 0);
-            ev[2] = sstet4_lidx(1, 0, 1, 0);
-            ev[3] = sstet4_lidx(1, 0, 0, 1);
-            func(ev);
-            return;
-        }
-
-        {
-            int p = 0;
-            for (int i = 0; i < n - 1; i++) {
-                const int layer_items = (n - i + 1) * (n - i) / 2;
-                for (int j = 0; j < n - i - 1; j++) {
-                    for (int k = 0; k < n - i - j - 1; k++) {
-                        ev[0] = p;
-                        ev[1] = p + 1;
-                        ev[2] = p + n - i - j;
-                        ev[3] = p + layer_items - j;
+        for (int c = 0; c < L; ++c) {
+            for (int b = c; b < L; ++b) {
+                for (int a = b; a < L; ++a) {
+                    for (int k = 0; k < 6; ++k) {
+                        int  s[3]   = {a, b, c};
+                        int  ev[4]  = {sstet4_lidx(L, a - b, b - c, c)};
+                        bool inside = true;
+                        for (int i = 0; i < 3 && inside; ++i) {
+                            ++s[path[k][i]];
+                            inside = s[0] >= s[1] && s[1] >= s[2];
+                            if (inside) ev[i + 1] = sstet4_lidx(L, s[0] - s[1], s[1] - s[2], s[2]);
+                        }
+                        if (!inside) continue;
+                        if (path[k][3]) {
+                            const int swap = ev[2];
+                            ev[2]          = ev[3];
+                            ev[3]          = swap;
+                        }
                         func(ev);
-                        p++;
                     }
-                    p++;
                 }
-                p++;
-            }
-        }
-
-        {
-            int p = 0;
-            for (int i = 0; i < n - 1; i++) {
-                const int layer_items = (n - i) * (n - i - 1) / 2;
-                for (int j = 0; j < n - i - 1; j++) {
-                    p++;
-                    for (int k = 1; k < n - i - j - 1; k++) {
-                        ev[0] = p;
-                        ev[1] = p + layer_items + n - i - j - 1;
-                        ev[2] = p + layer_items + n - i - j;
-                        ev[3] = p + layer_items + n - i - j - 1 + n - i - j - 1;
-                        func(ev);
-                        p++;
-                    }
-                    p++;
-                }
-                p++;
-            }
-        }
-
-        {
-            int p = 0;
-            for (int i = 0; i < n - 1; i++) {
-                const int layer_items = (n - i) * (n - i - 1) / 2;
-                for (int j = 0; j < n - i - 1; j++) {
-                    p++;
-                    for (int k = 1; k < n - i - j - 1; k++) {
-                        ev[0] = p;
-                        ev[1] = p + n - i - j;
-                        ev[2] = p + layer_items + n - i - j - 1 + n - i - j - 1;
-                        ev[3] = p + layer_items + n - i - j;
-                        func(ev);
-                        p++;
-                    }
-                    p++;
-                }
-                p++;
-            }
-        }
-
-        {
-            int p = 0;
-            for (int i = 0; i < n - 1; i++) {
-                const int layer_items = (n - i) * (n - i - 1) / 2;
-                for (int j = 0; j < n - i - 1; j++) {
-                    p++;
-                    for (int k = 1; k < n - i - j - 1; k++) {
-                        ev[0] = p;
-                        ev[1] = p + n - i - j - 1;
-                        ev[2] = p + layer_items + n - i - j - 1;
-                        ev[3] = p + layer_items + n - i - j - 1 + n - i - j - 1;
-                        func(ev);
-                        p++;
-                    }
-                    p++;
-                }
-                p++;
-            }
-        }
-
-        {
-            int p = 0;
-            for (int i = 1; i < n - 1; i++) {
-                p += n - i + 1;
-                const int layer_items = (n - i) * (n - i - 1) / 2;
-                for (int j = 0; j < n - i - 1; j++) {
-                    p++;
-                    for (int k = 1; k < n - i - j - 1; k++) {
-                        ev[0] = p;
-                        ev[1] = p + layer_items + n - i;
-                        ev[2] = p + layer_items + n - i - j + n - i;
-                        ev[3] = p + layer_items + n - i - j + n - i - 1;
-                        func(ev);
-                        p++;
-                    }
-                    p++;
-                }
-                p++;
-            }
-        }
-
-        {
-            int p = 0;
-            for (int i = 0; i < n - 1; i++) {
-                const int layer_items = (n - i) * (n - i - 1) / 2;
-                for (int j = 0; j < n - i - 1; j++) {
-                    p++;
-                    for (int k = 1; k < n - i - j - 1; k++) {
-                        ev[0] = p;
-                        ev[1] = p + n - i - j - 1;
-                        ev[2] = p + layer_items + n - i - j - 1 + n - i - j - 1;
-                        ev[3] = p + n - i - j;
-                        func(ev);
-                        p++;
-                    }
-                    p++;
-                }
-                p++;
             }
         }
     }
