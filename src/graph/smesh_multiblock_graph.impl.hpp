@@ -2,6 +2,7 @@
 #define SMESH_MULTIBLOCK_GRAPH_IMPL_HPP
 
 #include "smesh_multiblock_graph.hpp"
+#include "smesh_neighbor_buffers.hpp"
 #include "smesh_alloc.hpp"
 #include "smesh_adjacency.hpp"
 #include "smesh_graph.hpp"
@@ -107,10 +108,15 @@ int create_multiblock_crs_graph_from_n2e(
 
   {
     rowptr[0] = 0;
+    int max_nxe = 0;
+    for (block_idx_t b = 0; b < n_blocks; ++b) {
+      max_nxe = std::max(max_nxe, static_cast<int>(elem_num_nodes(element_types[b])));
+    }
+    const NeighborBuffers<idx_t> buffers(n_nodes, n2eptr, max_nxe);
 
 #pragma omp parallel
     {
-      idx_t n2nbuff[4096];
+      idx_t *const n2nbuff = buffers.local();
 #pragma omp for
       for (ptrdiff_t node = 0; node < n_nodes; ++node) {
         count_t ebegin = n2eptr[node];
@@ -129,7 +135,7 @@ int create_multiblock_crs_graph_from_n2e(
 
           for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
             idx_t neighnode = elems[b][edof_i][eidx];
-            SMESH_ASSERT(nneighs < 4096);
+            SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
             n2nbuff[nneighs++] = neighnode;
           }
         }
@@ -150,7 +156,7 @@ int create_multiblock_crs_graph_from_n2e(
 
 #pragma omp parallel
     {
-      idx_t n2nbuff[4096];
+      idx_t *const n2nbuff = buffers.local();
 #pragma omp for
       for (ptrdiff_t node = 0; node < n_nodes; ++node) {
         count_t ebegin = n2eptr[node];
@@ -167,7 +173,7 @@ int create_multiblock_crs_graph_from_n2e(
 
           for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
             idx_t neighnode = elems[b][edof_i][eidx];
-            SMESH_ASSERT(nneighs < 4096);
+            SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
             n2nbuff[nneighs++] = neighnode;
           }
         }
@@ -228,11 +234,16 @@ int create_multiblock_crs_graph_upper_triangular_from_n2e(
 
   {
     rowptr[0] = 0;
+    int max_nxe = 0;
+    for (block_idx_t b = 0; b < n_blocks; ++b) {
+      max_nxe = std::max(max_nxe, static_cast<int>(elem_num_nodes(element_types[b])));
+    }
+    const NeighborBuffers<idx_t> buffers(n_nodes, n2eptr, max_nxe);
 
     {
 #pragma omp parallel for
       for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-        idx_t n2nbuff[4096];
+        idx_t *const n2nbuff = buffers.local();
 
         count_t ebegin = n2eptr[node];
         count_t eend = n2eptr[node + 1];
@@ -250,7 +261,7 @@ int create_multiblock_crs_graph_upper_triangular_from_n2e(
           for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
             idx_t neighnode = elems[b][edof_i][eidx];
             if (neighnode > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = neighnode;
             }
           }
@@ -272,7 +283,7 @@ int create_multiblock_crs_graph_upper_triangular_from_n2e(
       {
 #pragma omp parallel for
         for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-          idx_t n2nbuff[4096];
+          idx_t *const n2nbuff = buffers.local();
           count_t ebegin = n2eptr[node];
           count_t eend = n2eptr[node + 1];
 
@@ -288,7 +299,7 @@ int create_multiblock_crs_graph_upper_triangular_from_n2e(
             for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
               idx_t neighnode = elems[b][edof_i][eidx];
               if (neighnode > node) {
-                SMESH_ASSERT(nneighs < 4096);
+                SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
                 n2nbuff[nneighs++] = neighnode;
               }
             }
@@ -621,10 +632,12 @@ int create_multiblock_edge_graph_from_n2e(
   SMESH_UNUSED(n_elements);
   count_t *rowptr = (count_t *)SMESH_ALLOC((n_nodes + 1) * sizeof(count_t));
   rowptr[0] = 0;
+  // At most an edge twice, the element's nodes repeated.
+  const NeighborBuffers<idx_t> buffers(n_nodes, n2eptr, 24);
 
 #pragma omp parallel
   {
-    idx_t n2nbuff[4096];
+    idx_t *const n2nbuff = buffers.local();
 #pragma omp for
     for (ptrdiff_t node = 0; node < n_nodes; ++node) {
       count_t nneighs = 0;
@@ -655,7 +668,7 @@ int create_multiblock_edge_graph_from_n2e(
             }
             const idx_t neighnode = block_elems[edof_i][eidx];
             if (static_cast<ptrdiff_t>(neighnode) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = neighnode;
             }
           }
@@ -674,7 +687,7 @@ int create_multiblock_edge_graph_from_n2e(
             const idx_t neighnode =
                 block_elems[quad4_edge_connectivity[lidx][d]][eidx];
             if (static_cast<ptrdiff_t>(neighnode) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = neighnode;
             }
           }
@@ -685,11 +698,11 @@ int create_multiblock_edge_graph_from_n2e(
             const idx_t n0 = block_elems[hex8_edges[e][0]][eidx];
             const idx_t n1 = block_elems[hex8_edges[e][1]][eidx];
             if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n1;
             }
             if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n0;
             }
           }
@@ -700,11 +713,11 @@ int create_multiblock_edge_graph_from_n2e(
             const idx_t n0 = block_elems[wedge6_edges[e][0]][eidx];
             const idx_t n1 = block_elems[wedge6_edges[e][1]][eidx];
             if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n1;
             }
             if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n0;
             }
           }
@@ -715,11 +728,11 @@ int create_multiblock_edge_graph_from_n2e(
             const idx_t n0 = block_elems[pyramid5_edges[e][0]][eidx];
             const idx_t n1 = block_elems[pyramid5_edges[e][1]][eidx];
             if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n1;
             }
             if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n0;
             }
           }
@@ -746,7 +759,7 @@ int create_multiblock_edge_graph_from_n2e(
 
 #pragma omp parallel
   {
-    idx_t n2nbuff[4096];
+    idx_t *const n2nbuff = buffers.local();
 #pragma omp for
     for (ptrdiff_t node = 0; node < n_nodes; ++node) {
       count_t nneighs = 0;
@@ -777,7 +790,7 @@ int create_multiblock_edge_graph_from_n2e(
             }
             const idx_t neighnode = block_elems[edof_i][eidx];
             if (static_cast<ptrdiff_t>(neighnode) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = neighnode;
             }
           }
@@ -796,7 +809,7 @@ int create_multiblock_edge_graph_from_n2e(
             const idx_t neighnode =
                 block_elems[quad4_edge_connectivity[lidx][d]][eidx];
             if (static_cast<ptrdiff_t>(neighnode) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = neighnode;
             }
           }
@@ -807,11 +820,11 @@ int create_multiblock_edge_graph_from_n2e(
             const idx_t n0 = block_elems[hex8_edges[e][0]][eidx];
             const idx_t n1 = block_elems[hex8_edges[e][1]][eidx];
             if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n1;
             }
             if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n0;
             }
           }
@@ -822,11 +835,11 @@ int create_multiblock_edge_graph_from_n2e(
             const idx_t n0 = block_elems[wedge6_edges[e][0]][eidx];
             const idx_t n1 = block_elems[wedge6_edges[e][1]][eidx];
             if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n1;
             }
             if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n0;
             }
           }
@@ -837,11 +850,11 @@ int create_multiblock_edge_graph_from_n2e(
             const idx_t n0 = block_elems[pyramid5_edges[e][0]][eidx];
             const idx_t n1 = block_elems[pyramid5_edges[e][1]][eidx];
             if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n1;
             }
             if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(nneighs < 4096);
+              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = n0;
             }
           }

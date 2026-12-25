@@ -2,6 +2,7 @@
 #define SMESH_SSTET4_GRAPH_IMPL_HPP
 
 #include "smesh_adjacency.hpp"
+#include "smesh_neighbor_buffers.hpp"
 #include "smesh_alloc.hpp"
 #include "smesh_graph.hpp"
 #include "smesh_multiblock_graph.hpp"
@@ -31,10 +32,12 @@ namespace smesh {
         static const int nnodesxelem = 4;
 
         rowptr[0] = 0;
+        // The edges of an element at one of its nodes.
+        const NeighborBuffers<idx_t> buffers(nnodes, n2eptr, 4);
 
 #pragma omp parallel for
         for (ptrdiff_t node = 0; node < nnodes; ++node) {
-            idx_t n2nbuff[2048];
+            idx_t *const n2nbuff = buffers.local();
             count_t ebegin = n2eptr[node];
             count_t eend   = n2eptr[node + 1];
             idx_t   nneighs = 0;
@@ -54,7 +57,7 @@ namespace smesh {
 
                 for (int d = 0; d < 3; d++) {
                     idx_t neighnode = elems[tet4_edge_connectivity[lidx][d]][eidx];
-                    SMESH_ASSERT(nneighs < 2048);
+                    SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
                     n2nbuff[nneighs++] = neighnode;
                 }
             }
@@ -72,7 +75,7 @@ namespace smesh {
 
 #pragma omp parallel for
         for (ptrdiff_t node = 0; node < nnodes; ++node) {
-            idx_t n2nbuff[2048];
+            idx_t *const n2nbuff = buffers.local();
             count_t ebegin  = n2eptr[node];
             count_t eend    = n2eptr[node + 1];
             idx_t   nneighs = 0;
@@ -120,10 +123,12 @@ namespace smesh {
         static const int nnodesxelem = 4;
 
         rowptr[0] = 0;
+        // The edges of an element at one of its nodes.
+        const NeighborBuffers<idx_t> buffers(nnodes, n2eptr, 4);
 
 #pragma omp parallel for
         for (ptrdiff_t node = 0; node < nnodes; ++node) {
-            idx_t n2nbuff[2048];
+            idx_t *const n2nbuff = buffers.local();
             count_t ebegin  = n2eptr[node];
             count_t eend    = n2eptr[node + 1];
             idx_t   nneighs = 0;
@@ -145,7 +150,7 @@ namespace smesh {
                 SMESH_ASSERT(lidx != -1);
 
                 for (int d = 0; d < 3; d++) {
-                    SMESH_ASSERT(nneighs < 2048);
+                    SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
                     n2nbuff[nneighs++] = block_elems[tet4_edge_connectivity[lidx][d]][eidx];
                 }
             }
@@ -163,7 +168,7 @@ namespace smesh {
 
 #pragma omp parallel for
         for (ptrdiff_t node = 0; node < nnodes; ++node) {
-            idx_t n2nbuff[2048];
+            idx_t *const n2nbuff = buffers.local();
             count_t ebegin  = n2eptr[node];
             count_t eend    = n2eptr[node + 1];
             idx_t   nneighs = 0;

@@ -2,6 +2,7 @@
 #define SMESH_SSQUAD4_GRAPH_IMPL_HPP
 
 #include "smesh_alloc.hpp"
+#include "smesh_neighbor_buffers.hpp"
 #include "smesh_graph.hpp"
 #include "smesh_multiblock_graph.hpp"
 #include "smesh_search.hpp"
@@ -31,10 +32,12 @@ int quad4_build_edge_graph_from_n2e(
 
   {
     rowptr[0] = 0;
+    // The edges of an element at one of its nodes.
+    const NeighborBuffers<idx_t> buffers(nnodes, n2eptr, 4);
 
 #pragma omp parallel for
     for (ptrdiff_t node = 0; node < nnodes; ++node) {
-      idx_t n2nbuff[2048];
+      idx_t *const n2nbuff = buffers.local();
 
       count_t ebegin = n2eptr[node];
       count_t eend = n2eptr[node + 1];
@@ -58,7 +61,7 @@ int quad4_build_edge_graph_from_n2e(
 
         for (int d = 0; d < 2; d++) {
           idx_t neighnode = elems[quad4_lagr_conn[lidx][d]][eidx];
-          SMESH_ASSERT(nneighs < 2048);
+          SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
 
           n2nbuff[nneighs++] = neighnode;
         }
@@ -77,7 +80,7 @@ int quad4_build_edge_graph_from_n2e(
 
 #pragma omp parallel for
     for (ptrdiff_t node = 0; node < nnodes; ++node) {
-      idx_t n2nbuff[2048];
+      idx_t *const n2nbuff = buffers.local();
 
       count_t ebegin = n2eptr[node];
       count_t eend = n2eptr[node + 1];
@@ -98,7 +101,7 @@ int quad4_build_edge_graph_from_n2e(
 
         for (int d = 0; d < 2; d++) {
           idx_t neighnode = elems[quad4_lagr_conn[lidx][d]][eidx];
-          SMESH_ASSERT(nneighs < 2048);
+          SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
 
           n2nbuff[nneighs++] = neighnode;
         }
@@ -135,10 +138,12 @@ static int quad4_build_edge_graph_from_multiblock_n2e(
     static const int nnodesxelem = 4;
 
     rowptr[0] = 0;
+    // The edges of an element at one of its nodes.
+    const NeighborBuffers<idx_t> buffers(nnodes, n2eptr, 4);
 
 #pragma omp parallel for
     for (ptrdiff_t node = 0; node < nnodes; ++node) {
-        idx_t   n2nbuff[2048];
+        idx_t *const n2nbuff = buffers.local();
         count_t ebegin  = n2eptr[node];
         count_t eend    = n2eptr[node + 1];
         idx_t   nneighs = 0;
@@ -160,7 +165,7 @@ static int quad4_build_edge_graph_from_multiblock_n2e(
             SMESH_ASSERT(lidx != -1);
 
             for (int d = 0; d < 2; d++) {
-                SMESH_ASSERT(nneighs < 2048);
+                SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
                 const idx_t neighnode = block_elems[quad4_lagr_conn[lidx][d]][eidx];
                 n2nbuff[nneighs++] = neighnode;
             }
@@ -179,7 +184,7 @@ static int quad4_build_edge_graph_from_multiblock_n2e(
 
 #pragma omp parallel for
     for (ptrdiff_t node = 0; node < nnodes; ++node) {
-        idx_t   n2nbuff[2048];
+        idx_t *const n2nbuff = buffers.local();
         count_t ebegin  = n2eptr[node];
         count_t eend    = n2eptr[node + 1];
         idx_t   nneighs = 0;
