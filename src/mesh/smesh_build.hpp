@@ -161,9 +161,12 @@ void mesh_fill_quad4_square(
  * `elem = xi + nx*yi + nx*ny*zi`.
  *
  * **TET4 generation per cell**: for each of the 6 quad faces, the face is split
- * into 2 triangles \((0,1,2)\) and \((0,2,3)\) (in that face’s local node
+ * into 2 triangles \((0,1,2)\) and \((2,3,0)\) (in that face’s local node
  * ordering), and each triangle forms a tetrahedron with the cell center as the
- * 4th node. This yields 12 tetrahedra per cell.
+ * 4th node. This yields 12 tetrahedra per cell. The diagonal of the face is the
+ * edge 0-2 of both: the cut of a semi-structured TET4 joins the middles of 0-2
+ * and 1-3 (sstet4_transfer::for_each_microtet), which are then the closest pair,
+ * whatever the sizes of the box, and the micro tetrahedra the least flat.
  *
  * @tparam idx_t Index type for connectivity (e.g. `int32_t`, `int64_t`).
  * @tparam geom_t Coordinate scalar type (e.g. `float`, `double`).

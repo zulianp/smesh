@@ -217,9 +217,9 @@ int tet4_cube_create_distributed(
       elems[2][le] = cube_nodes[fn[2]];
       elems[3][le] = center_idx;
     } else {
-      elems[0][le] = cube_nodes[fn[0]];
-      elems[1][le] = cube_nodes[fn[2]];
-      elems[2][le] = cube_nodes[fn[3]];
+      elems[0][le] = cube_nodes[fn[2]];
+      elems[1][le] = cube_nodes[fn[3]];
+      elems[2][le] = cube_nodes[fn[0]];
       elems[3][le] = center_idx;
     }
   }

@@ -324,9 +324,9 @@ void mesh_fill_tet4_cube(
           elements[3][t0] = center_idx;
 
           const ptrdiff_t t1 = base + face * 2 + 1;
-          elements[0][t1] = cube_nodes[fn[0]];
-          elements[1][t1] = cube_nodes[fn[2]];
-          elements[2][t1] = cube_nodes[fn[3]];
+          elements[0][t1] = cube_nodes[fn[2]];
+          elements[1][t1] = cube_nodes[fn[3]];
+          elements[2][t1] = cube_nodes[fn[0]];
           elements[3][t1] = center_idx;
         }
       }
