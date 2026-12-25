@@ -425,7 +425,7 @@ namespace smesh {
             auto macro_p = mesh->points()->data();
 
             if (use_GLL) {
-                const double *qx{nullptr};
+                const real_t *qx{nullptr};
                 switch (level) {
                     case 1: {
                         qx = line_GL_q2_x;
@@ -1031,7 +1031,7 @@ namespace smesh {
         auto macro_p = mesh->points()->data();
 
         if (use_GLL) {
-            const double *qx{nullptr};
+            const real_t *qx{nullptr};
             switch (level) {
                 case 1: {
                     qx = line_GL_q2_x;
