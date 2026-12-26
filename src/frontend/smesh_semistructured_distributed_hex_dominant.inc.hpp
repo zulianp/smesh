@@ -1,85 +1,3 @@
-/// found[i]: whether one of the ranks has queries[i] among its triangles. The rank of the first, smallest
-/// corner answers.
-static int find_triangles(MPI_Comm                                     comm,
-                          const ptrdiff_t                              n_nodes_global,
-                          const std::vector<TriangleKey<large_idx_t>> &triangles,
-                          const std::vector<TriangleKey<large_idx_t>> &queries,
-                          std::vector<char>                           &found) {
-    int size = 1;
-    MPI_Comm_size(comm, &size);
-    using Keys                  = std::vector<TriangleKey<large_idx_t>>;
-    const ptrdiff_t n_space_pad = id_space_size(n_nodes_global, size);
-
-    // The keys at the ranks that answer for them; `slot` is where each one was sent from
-    const auto route = [&](const Keys              &keys,
-                           std::vector<i64>        &send_count,
-                           std::vector<i64>        &send_displs,
-                           std::vector<i64>        &recv_count,
-                           std::vector<i64>        &recv_displs,
-                           std::vector<ptrdiff_t>  &slot,
-                           Keys                    &recv) {
-        const auto owner = [&](const TriangleKey<large_idx_t> &key) { return rank_owner(n_space_pad, (ptrdiff_t)key[0], size); };
-        send_count.assign((size_t)size, 0);
-        recv_count.assign((size_t)size, 0);
-        send_displs.assign((size_t)size + 1, 0);
-        recv_displs.assign((size_t)size + 1, 0);
-        for (const auto &key : keys) {
-            send_count[(size_t)owner(key)]++;
-        }
-        SMESH_MPI_CATCH(MPI_Alltoall(send_count.data(), 1, mpi_type<i64>(), recv_count.data(), 1, mpi_type<i64>(), comm));
-        for (int r = 0; r < size; ++r) {
-            send_displs[(size_t)r + 1] = send_displs[(size_t)r] + send_count[(size_t)r];
-            recv_displs[(size_t)r + 1] = recv_displs[(size_t)r] + recv_count[(size_t)r];
-        }
-        Keys             send(keys.size());
-        std::vector<i64> next(send_displs.begin(), send_displs.end() - 1);
-        slot.resize(keys.size());
-        for (size_t i = 0; i < keys.size(); ++i) {
-            slot[i]               = (ptrdiff_t)next[(size_t)owner(keys[i])]++;
-            send[(size_t)slot[i]] = keys[i];
-        }
-        recv.resize((size_t)recv_displs[(size_t)size]);
-        return all_to_allv_64v(reinterpret_cast<const large_idx_t *>(send.data()),
-                               send_count.data(),
-                               send_displs.data(),
-                               reinterpret_cast<large_idx_t *>(recv.data()),
-                               recv_count.data(),
-                               recv_displs.data(),
-                               3,
-                               comm,
-                               k_alltoall_chunk);
-    };
-
-    std::vector<i64>       send_count, send_displs, recv_count, recv_displs;
-    std::vector<ptrdiff_t> slot;
-    Keys                   here, asked;
-    if (route(triangles, send_count, send_displs, recv_count, recv_displs, slot, here) != SMESH_SUCCESS ||
-        route(queries, send_count, send_displs, recv_count, recv_displs, slot, asked) != SMESH_SUCCESS) {
-        return SMESH_FAILURE;
-    }
-    std::sort(here.begin(), here.end());
-
-    std::vector<int> answer(asked.size()), reply(queries.size());
-    for (size_t i = 0; i < asked.size(); ++i) {
-        answer[i] = std::binary_search(here.begin(), here.end(), asked[i]);
-    }
-    if (all_to_allv_64v(answer.data(),
-                        recv_count.data(),
-                        recv_displs.data(),
-                        reply.data(),
-                        send_count.data(),
-                        send_displs.data(),
-                        1,
-                        comm,
-                        k_alltoall_chunk) != SMESH_SUCCESS) {
-        return SMESH_FAILURE;
-    }
-    for (size_t i = 0; i < queries.size(); ++i) {
-        found[i] = (char)reply[(size_t)slot[i]];
-    }
-    return SMESH_SUCCESS;
-}
-
 std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int                    level,
                                                                  const std::shared_ptr<Mesh> &mesh,
                                                                  const bool                   hierarchical_ordering) {
@@ -209,28 +127,8 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
     }
 
     CutQuads cut;
-    {
-        std::vector<SharedBuffer<element_idx_t>> hft_keep((size_t)n_blocks);
-        std::vector<const element_idx_t *>       hft((size_t)n_blocks);
-        for (ptrdiff_t b = 0; b < n_blocks; ++b) {
-            hft_keep[(size_t)b] = mesh->half_face_table((block_idx_t)b);
-            hft[(size_t)b]      = hft_keep[(size_t)b]->data();
-        }
-        using Keys = std::vector<TriangleKey<large_idx_t>>;
-        if (find_cut_quads<large_idx_t>(
-                    n_blocks,
-                    block_types,
-                    n_e,
-                    n_owned_b,
-                    coarse_soa,
-                    hft.data(),
-                    [&](const idx_t node) { return coarse_nmap[node]; },
-                    [&](const Keys &triangles, const Keys &queries, std::vector<char> &found) {
-                        return find_triangles(comm->get(), n_coarse_global, triangles, queries, found);
-                    },
-                    cut) != SMESH_SUCCESS) {
-            return nullptr;
-        }
+    if (find_cut_quads(*mesh, cut) != SMESH_SUCCESS) {
+        return nullptr;
     }
 
     LocalSideTable lst[4];

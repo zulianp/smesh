@@ -15,6 +15,7 @@
 #include "smesh_sstet4_mesh.hpp"
 #include "smesh_sswedge.hpp"
 #include "smesh_sswedge_mesh.hpp"
+#include "smesh_tet4_split.hpp"
 #include "smesh_tracer.hpp"
 
 #include <algorithm>

@@ -49,6 +49,26 @@ void mesh_hex8_emit_24_tet4(
 }
 
 template <typename idx_t>
+void mesh_hex8_emit_12_tet4(
+    const idx_t *corner, const int cuts, const idx_t cell_center,
+    idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT tet4_elements,
+    const ptrdiff_t tet_begin) {
+  static const int k_triangle[2][2][3] = {{{0, 1, 2}, {0, 2, 3}},
+                                          {{1, 2, 3}, {1, 3, 0}}};
+  for (int face = 0; face < 6; ++face) {
+    const int *fn = hex8_outward_face_nodes[face];
+    for (int half = 0; half < 2; ++half) {
+      const int *tri = k_triangle[(cuts >> face) & 1][half];
+      const ptrdiff_t t = tet_begin + face * 2 + half;
+      tet4_elements[0][t] = corner[fn[tri[1]]];
+      tet4_elements[1][t] = corner[fn[tri[0]]];
+      tet4_elements[2][t] = corner[fn[tri[2]]];
+      tet4_elements[3][t] = cell_center;
+    }
+  }
+}
+
+template <typename idx_t>
 void mesh_tet15_to_4x_hex8(
     const ptrdiff_t n_elements,
     const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT tet15_elements,
@@ -146,35 +166,6 @@ void mesh_wedge6_to_3x_tet4(
     T1[o + 2] = v4;
     T2[o + 2] = v5;
     T3[o + 2] = v3;
-  }
-}
-
-template <typename idx_t>
-void mesh_pyramid5_to_2x_tet4(
-    const ptrdiff_t n_elements,
-    const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT pyramid5_elements,
-    idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT tet4_elements) {
-  for (ptrdiff_t e = 0; e < n_elements; e++) {
-    const idx_t i0 = pyramid5_elements[0][e];
-    const idx_t i1 = pyramid5_elements[1][e];
-    const idx_t i2 = pyramid5_elements[2][e];
-    const idx_t i3 = pyramid5_elements[3][e];
-    const idx_t i4 = pyramid5_elements[4][e];
-
-    idx_t *node0 = &tet4_elements[0][e * 2];
-    idx_t *node1 = &tet4_elements[1][e * 2];
-    idx_t *node2 = &tet4_elements[2][e * 2];
-    idx_t *node3 = &tet4_elements[3][e * 2];
-
-    node0[0] = i0;
-    node1[0] = i1;
-    node2[0] = i2;
-    node3[0] = i4;
-
-    node0[1] = i0;
-    node1[1] = i2;
-    node2[1] = i3;
-    node3[1] = i4;
   }
 }
 

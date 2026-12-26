@@ -26,6 +26,14 @@ void mesh_hex8_emit_24_tet4(
     idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT tet4_elements,
     const ptrdiff_t tet_begin);
 
+/// The 12 tets of a hexahedron around its center, number 2 s and 2 s + 1 on side s of hex8_outward_face_nodes,
+/// which is cut along its nodes 0-2, or 1-3 where bit s of `cuts` is set. Their side 3 is on the hexahedron's.
+template <typename idx_t>
+void mesh_hex8_emit_12_tet4(
+    const idx_t *corner, const int cuts, const idx_t cell_center,
+    idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT tet4_elements,
+    const ptrdiff_t tet_begin);
+
 template <typename idx_t>
 void mesh_tet15_to_4x_hex8(
     const ptrdiff_t n_elements,
@@ -66,11 +74,8 @@ void mesh_wedge6_to_3x_tet4(
     const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT wedge6_elements,
     idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT tet4_elements);
 
-template <typename idx_t>
-void mesh_pyramid5_to_2x_tet4(
-    const ptrdiff_t n_elements,
-    const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT pyramid5_elements,
-    idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT tet4_elements);
+/// The two splits of a pyramid, its base cut along 0-2 or along 1-3 (local nodes, as in wedge6_tet4_local)
+static const int pyramid5_tet4_local[2][8] = {{0, 1, 2, 4, 0, 2, 3, 4}, {1, 2, 3, 4, 1, 3, 0, 4}};
 
 template <typename idx_t>
 void mesh_quad4_to_2x_tri3(

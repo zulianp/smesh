@@ -16,6 +16,7 @@
 #include "smesh_ssquad4.hpp"
 #include "smesh_sstet4.hpp"
 #include "smesh_sswedge.hpp"
+#include "smesh_tet4_split.hpp"
 #include "smesh_tracer.hpp"
 
 #include <algorithm>
@@ -1130,9 +1131,6 @@ int MeshTransformsDistributed::conversion_factor(const enum ElemType from, const
     if (from == WEDGE6 && to == TET4) {
         return 3;
     }
-    if (from == PYRAMID5 && to == TET4) {
-        return 2;
-    }
     if (from == QUAD4 && to == TRI3) {
         return 2;
     }
@@ -1344,13 +1342,14 @@ std::shared_ptr<Mesh> MeshTransformsDistributed::extrude(const std::shared_ptr<M
     int *ua = (int *)SMESH_ALLOC((size_t)n_coarse_local * sizeof(int));
     int *sh = (int *)SMESH_ALLOC((size_t)n_coarse_local * sizeof(int));
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
-        uo[i] = i < n_coarse_owned ? 1 : 0;
-        ua[i] = i >= n_coarse_owned ? 1 : 0;
+        uo[i] = i < n_coarse_owned + dist->n_nodes_ghosts() ? 1 : 0;
+        ua[i] = uo[i] ? 0 : 1;
         sh[i] = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
     }
 
     LocalNodeOrder order(rank, comm->size());
-    count_entity_nodes(n_coarse_local, n_per, coarse_owner, sh, uo, ua, order);    order.start();
+    count_entity_nodes(n_coarse_local, n_per, coarse_owner, sh, uo, ua, order);
+    order.start();
     const ptrdiff_t n_owned  = order.n_owned;
     const ptrdiff_t n_shared = order.n_shared;
     const ptrdiff_t n_ghosts = order.n_ghosts;
@@ -1707,13 +1706,6 @@ MeshTransformsDistributed::derefine(const std::shared_ptr<Mesh>              &me
     return ret;
 }
 
-static int tet4_child_factor(const enum ElemType type) {
-    if (type == HEX8) {
-        return 24;
-    }
-    return MeshTransformsDistributed::conversion_factor(type, TET4);
-}
-
 static bool converts_to_tet4_mpi(const enum ElemType type) {
     return type == HEX8 || type == TET4 || type == WEDGE6 || type == PYRAMID5;
 }
@@ -1734,7 +1726,7 @@ static void sort4_by_gid(large_idx_t *g, idx_t *l) {
 }
 
 std::shared_ptr<Mesh>
-MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Mesh> &mesh) {
+MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
     if (!mesh || !mesh->is_distributed()) {
         return nullptr;
     }
@@ -1754,10 +1746,18 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
     int bad_any = 0;
     if (MPI_Allreduce(&bad, &bad_any, 1, MPI_INT, MPI_MAX, comm->get()) != MPI_SUCCESS || bad_any) {
         if (bad) {
-            fprintf(stderr, "HEX8→TET4: unsupported block or spatial dimension\n");
+            fprintf(stderr, "Conversion to TET4: unsupported block or spatial dimension\n");
         }
         return nullptr;
     }
+
+    const bool all_hex8 = has_only_hex8(*mesh);
+    Tet4Splits splits;
+    if (!all_hex8 && create_tet4_splits(*mesh, splits) != SMESH_SUCCESS) {
+        return nullptr;
+    }
+    const int  n_face_centers = all_hex8 ? 6 : 0;
+    const auto child_factor   = [all_hex8](const enum ElemType type) { return all_hex8 ? 24 : tet4_split_size(type); };
 
     const ptrdiff_t    n_coarse_local  = mesh->n_nodes();
     const ptrdiff_t    n_coarse_owned  = dist->n_nodes_owned();
@@ -1776,7 +1776,7 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
         if (block->element_type() != HEX8) {
             continue;
         }
-        n_face_inc += block->n_elements() * 6;
+        n_face_inc += block->n_elements() * n_face_centers;
         n_cell_inc += block->n_elements();
         n_hex_owned += block->n_elements_owned();
     }
@@ -1807,7 +1807,7 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
             for (int d = 0; d < 8; ++d) {
                 corner[d] = soa[d][e];
             }
-            for (int s = 0; s < 6; ++s) {
+            for (int s = 0; s < n_face_centers; ++s) {
                 const int  *fn = hex8_outward_face_nodes[s];
                 large_idx_t g[4];
                 idx_t       l[4];
@@ -1919,7 +1919,7 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
     if (MPI_Allreduce(&n_hex_owned, &n_hex_owned_sum, 1, mpi_type<ptrdiff_t>(), MPI_SUM, comm->get()) !=
             MPI_SUCCESS ||
         n_cells_global != n_hex_owned_sum) {
-        fprintf(stderr, "HEX8→TET4: cell-center count %ld != owned hexes %ld\n",
+        fprintf(stderr, "Conversion to TET4: cell-center count %ld != owned hexes %ld\n",
                 (long)n_cells_global, (long)n_hex_owned_sum);
         SMESH_FREE(face_corners);
         SMESH_FREE(cell_corners);
@@ -1953,7 +1953,7 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
         const ptrdiff_t n_owned = block->n_elements_owned();
         for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
             const int from_owned = e < n_owned ? 1 : 0;
-            for (int s = 0; s < 6; ++s) {
+            for (int s = 0; s < n_face_centers; ++s) {
                 const ptrdiff_t u = face_inc_to_uniq[iface];
                 for (int k = 0; k < 4; ++k) {
                     uniq_face_corners[u * 4 + k] = face_corners[iface * 4 + k];
@@ -1998,7 +1998,7 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
     int             overflow_any = 0;
     if (MPI_Allreduce(&overflow, &overflow_any, 1, MPI_INT, MPI_MAX, comm->get()) != MPI_SUCCESS ||
         overflow_any) {
-        fprintf(stderr, "HEX8→TET4: local node count exceeds idx_t\n");
+        fprintf(stderr, "Conversion to TET4: local node count exceeds idx_t\n");
         SMESH_FREE(face_inc_to_uniq);
         SMESH_FREE(face_gid);
         SMESH_FREE(face_owner);
@@ -2084,7 +2084,7 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
     ptrdiff_t n_elem_ghosts = 0;
     for (ptrdiff_t b = 0; b < n_blocks; ++b) {
         auto      block  = mesh->block((size_t)b);
-        const int factor = tet4_child_factor(block->element_type());
+        const int factor = child_factor(block->element_type());
         if (!any_block) {
             local_fmin = factor;
             local_fmax = factor;
@@ -2115,11 +2115,11 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
     for (ptrdiff_t b = 0; b < n_blocks; ++b) {
         auto            src    = mesh->block((size_t)b);
         const ptrdiff_t n_e    = src->n_elements();
-        const int       factor = tet4_child_factor(src->element_type());
+        const int       factor = child_factor(src->element_type());
         auto            soa    = src->elements()->data();
         auto            out    = create_host_buffer<idx_t>(4, (size_t)n_e * (size_t)factor);
         auto            o      = out->data();
-        if (src->element_type() == HEX8) {
+        if (all_hex8) {
             for (ptrdiff_t e = 0; e < n_e; ++e) {
                 idx_t corner[8];
                 idx_t fc[6];
@@ -2139,18 +2139,16 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
                 }
             }
         } else {
-            const int nxe = src->n_nodes_per_element();
-            auto      mapped = create_host_buffer<idx_t>(nxe, (size_t)n_e);
-            auto      md     = mapped->data();
-            for (int v = 0; v < nxe; ++v) {
-                for (ptrdiff_t e = 0; e < n_e; ++e) {
-                    md[v][e] = corner_ss[soa[v][e]];
+            const enum ElemType type      = src->element_type();
+            const int           n_corners = src->n_nodes_per_element();
+            const i16 *const    split     = splits[(size_t)b]->data();
+            for (ptrdiff_t e = 0; e < n_e; ++e) {
+                idx_t corner[8];
+                for (int d = 0; d < n_corners; ++d) {
+                    corner[d] = corner_ss[soa[d][e]];
                 }
-            }
-            if (src->element_type() == WEDGE6) {
-                mesh_wedge6_to_3x_tet4<idx_t>(n_e, md, o);
-            } else {
-                mesh_pyramid5_to_2x_tet4<idx_t>(n_e, md, o);
+                const idx_t cell = type == HEX8 ? cell_ss[cell_inc_to_uniq[icell++]] : 0;
+                emit_tet4_split(type, split[e], corner, cell, e, o);
             }
         }
         auto new_block = std::make_shared<Mesh::Block>();
@@ -2206,7 +2204,7 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
                            n_elem_ghosts,
                            emap,
                            aura_emap);
-    if (ret && copy_meta_through_convert(mesh, ret, corner_ss, n_coarse_local) != SMESH_SUCCESS) {
+    if (ret && copy_meta_through_convert(mesh, ret, corner_ss, n_coarse_local, all_hex8 ? nullptr : &splits) != SMESH_SUCCESS) {
         ret = nullptr;
     }
 

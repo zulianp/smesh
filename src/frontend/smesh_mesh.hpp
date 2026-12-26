@@ -740,10 +740,11 @@ public:
                                        const enum ElemType element_type);
   static void clone_distributed(const Mesh &src, Mesh &dst);
   static int attach_convert_distributed(const Mesh &src, Mesh &dst);
-  /// HEX8 blocks become 24 TET4 each (shared face centers + cell centers).
-  /// Other blocks that convert to TET4 are converted in the same mesh.
+  /// A mesh of HEX8 gets 24 TET4 per element (shared face centers + cell
+  /// centers). With WEDGE6, PYRAMID5 or TET4 blocks, all elements are split as
+  /// create_tet4_splits says: 12, 3, 2 and 1 TET4 per element.
   static std::shared_ptr<Mesh>
-  convert_hex8_to_quality_tet4(const std::shared_ptr<Mesh> &mesh);
+  convert_to_tet4(const std::shared_ptr<Mesh> &mesh);
   static std::shared_ptr<Mesh>
   attach_sshex_to_hex8(const std::shared_ptr<Mesh> &ss,
                        const std::shared_ptr<Mesh> &hex);
@@ -767,10 +768,14 @@ std::shared_ptr<Mesh> convert_to(const enum ElemType element_type,
 /// Copy block-aligned sidesets, nodesets, edgesets, and parametrizations from
 /// \p src onto a mesh just built by `convert_to`. \p node_old_to_new remaps
 /// nodeset local ids (length \p n_old_nodes); null leaves those ids unchanged.
+/// \p splits: the elements' splits where create_tet4_splits made them.
 int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
                               const std::shared_ptr<Mesh> &dst,
                               const idx_t *node_old_to_new,
-                              ptrdiff_t n_old_nodes);
+                              ptrdiff_t n_old_nodes,
+                              const std::vector<SharedBuffer<i16>> *splits = nullptr);
+/// Whether every block is of HEX8.
+bool has_only_hex8(const Mesh &mesh);
 std::shared_ptr<Mesh> promote_to(const enum ElemType element_type,
                                  const std::shared_ptr<Mesh> &mesh);
 std::shared_ptr<Mesh> refine(const std::shared_ptr<Mesh> &mesh,

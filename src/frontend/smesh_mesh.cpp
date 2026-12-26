@@ -28,6 +28,7 @@
 #include "smesh_sshex8_graph.hpp"
 #include "smesh_sshex8_mesh.hpp"
 #include "smesh_surface_is_closed.hpp"
+#include "smesh_tet4_split.hpp"
 #include "smesh_tracer.hpp"
 #include "smesh_volume_to_surface.hpp"
 #include "smesh_write.hpp"
@@ -5546,8 +5547,20 @@ static bool hex8_face_owned(const block_idx_t block, const ptrdiff_t element,
   return element < static_cast<ptrdiff_t>(neighbor);
 }
 
-static bool converts_to_tet4(const enum ElemType type) {
-  return type == HEX8 || type == TET4 || type == WEDGE6 || type == PYRAMID5;
+/// Whether `convert_to` TET4 needs the elements' neighbours: hexahedra get nodes in the middle of their sides, or
+/// all elements splits that agree. A copy, and the prisms of a serial mesh (mesh_wedge6_to_3x_tet4), do not.
+static bool converts_to_tet4_with_neighbours(const Mesh &mesh) {
+  bool split = mesh.is_distributed();
+  int n_tet4 = 0;
+  for (size_t b = 0; b < mesh.n_blocks(); ++b) {
+    const enum ElemType type = mesh.element_type(static_cast<block_idx_t>(b));
+    if (type != HEX8 && type != TET4 && type != WEDGE6 && type != PYRAMID5) {
+      return false;
+    }
+    n_tet4 += type == TET4;
+    split |= type != mesh.element_type(0) || type == HEX8 || type == PYRAMID5;
+  }
+  return split && static_cast<size_t>(n_tet4) < mesh.n_blocks();
 }
 
 struct ConvertSideChild {
@@ -5559,15 +5572,19 @@ enum ConvertSideKind {
   kConvertSideClone = 0,
   kConvertSideHex8Tet4,
   kConvertSideWedge6Tet4,
-  kConvertSidePyramid5Tet4,
+  kConvertSideTet4Split,
   kConvertSideQuad4Tri3,
   kConvertSideUnsupported
 };
 
 static ConvertSideKind convert_side_kind(const enum ElemType from,
-                                        const enum ElemType to) {
+                                        const enum ElemType to,
+                                        const bool split) {
   if (from == to || (from == HEX8 && to == PROTEUS_HEX8)) {
     return kConvertSideClone;
+  }
+  if (split && to == TET4) {
+    return kConvertSideTet4Split;
   }
   if (from == HEX8 && to == TET4) {
     return kConvertSideHex8Tet4;
@@ -5575,16 +5592,13 @@ static ConvertSideKind convert_side_kind(const enum ElemType from,
   if (from == WEDGE6 && to == TET4) {
     return kConvertSideWedge6Tet4;
   }
-  if (from == PYRAMID5 && to == TET4) {
-    return kConvertSidePyramid5Tet4;
-  }
   if (from == QUAD4 && to == TRI3) {
     return kConvertSideQuad4Tri3;
   }
   return kConvertSideUnsupported;
 }
 
-static int convert_side_factor(const ConvertSideKind kind) {
+static int convert_side_factor(const ConvertSideKind kind, const enum ElemType from) {
   switch (kind) {
   case kConvertSideClone:
     return 1;
@@ -5592,8 +5606,8 @@ static int convert_side_factor(const ConvertSideKind kind) {
     return 24;
   case kConvertSideWedge6Tet4:
     return 3;
-  case kConvertSidePyramid5Tet4:
-    return 2;
+  case kConvertSideTet4Split:
+    return tet4_split_size(from);
   case kConvertSideQuad4Tri3:
     return 2;
   case kConvertSideUnsupported:
@@ -5618,21 +5632,9 @@ static int convert_side_children(const ConvertSideKind kind, const int lfi,
   case kConvertSideWedge6Tet4:
     // Depends on the prism's nodes: wedge6_tet4_side_children
     return -1;
-  case kConvertSidePyramid5Tet4: {
-    static const ConvertSideChild k_child[5][2] = {
-        {{0, 0}, {0, 0}}, {{0, 1}, {0, 0}}, {{1, 1}, {0, 0}},
-        {{1, 2}, {0, 0}}, {{0, 3}, {1, 3}},
-    };
-    static const int k_n[5] = {1, 1, 1, 1, 2};
-    if (lfi < 0 || lfi > 4) {
-      return -1;
-    }
-    const int n = k_n[lfi];
-    for (int i = 0; i < n; ++i) {
-      out[i] = k_child[lfi][i];
-    }
-    return n;
-  }
+  case kConvertSideTet4Split:
+    // Depends on the element's split: tet4_split_side
+    return -1;
   case kConvertSideQuad4Tri3: {
     static const ConvertSideChild k_child[4] = {
         {0, 0},
@@ -5719,7 +5721,8 @@ static int fit_converted_element(const ptrdiff_t v, element_idx_t *const out) {
 static std::shared_ptr<Sideset>
 expand_sideset_through_convert(const Mesh &src, const Mesh &dst, const std::shared_ptr<Sideset> &ss,
                                const ConvertSideKind kind, const int factor,
-                               const ptrdiff_t n_coarse) {
+                               const ptrdiff_t n_coarse,
+                               const i16 *const splits) {
   const ptrdiff_t n = ss->size();
   const element_idx_t *parent = ss->parent()->data();
   const i16 *lfi = ss->lfi()->data();
@@ -5727,15 +5730,25 @@ expand_sideset_through_convert(const Mesh &src, const Mesh &dst, const std::shar
   ConvertSideChild child[4];
   const idx_t *const *const wedges =
       kind == kConvertSideWedge6Tet4 ? src.elements(ss->block_id())->data() : nullptr;
+  const auto children = [&](const ptrdiff_t i) -> int {
+    if (kind == kConvertSideTet4Split) {
+      int out[2][2];
+      const int n_out = tet4_split_side(src.element_type(ss->block_id()), splits[parent[i]], lfi[i], out);
+      for (int k = 0; k < n_out; ++k) {
+        child[k] = {out[k][0], out[k][1]};
+      }
+      return n_out;
+    }
+    return kind == kConvertSideWedge6Tet4
+               ? wedge6_tet4_side_children(wedges, parent[i], lfi[i], child)
+               : convert_side_children(kind, lfi[i], child);
+  };
   for (ptrdiff_t i = 0; i < n; ++i) {
     if (parent[i] < 0 || static_cast<ptrdiff_t>(parent[i]) >= n_coarse) {
       SMESH_ERROR("convert_to: sideset parent out of range\n");
       return nullptr;
     }
-    const int n_child =
-        kind == kConvertSideWedge6Tet4
-            ? wedge6_tet4_side_children(wedges, parent[i], lfi[i], child)
-            : convert_side_children(kind, lfi[i], child);
+    const int n_child = children(i);
     if (n_child < 1) {
       SMESH_ERROR("convert_to: sideset face %d is invalid\n", (int)lfi[i]);
       return nullptr;
@@ -5750,10 +5763,7 @@ expand_sideset_through_convert(const Mesh &src, const Mesh &dst, const std::shar
   ptrdiff_t w = 0;
   const ptrdiff_t n_fine = dst.n_elements(ss->block_id());
   for (ptrdiff_t i = 0; i < n; ++i) {
-    const int n_child =
-        kind == kConvertSideWedge6Tet4
-            ? wedge6_tet4_side_children(wedges, parent[i], lfi[i], child)
-            : convert_side_children(kind, lfi[i], child);
+    const int n_child = children(i);
     for (int c = 0; c < n_child; ++c) {
       const ptrdiff_t fine =
           static_cast<ptrdiff_t>(parent[i]) * factor + child[c].off;
@@ -5781,7 +5791,8 @@ expand_sideset_through_convert(const Mesh &src, const Mesh &dst, const std::shar
 int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
                               const std::shared_ptr<Mesh> &dst,
                               const idx_t *node_old_to_new,
-                              const ptrdiff_t n_old_nodes) {
+                              const ptrdiff_t n_old_nodes,
+                              const std::vector<SharedBuffer<i16>> *const splits) {
   if (!src || !dst || src.get() == dst.get()) {
     return SMESH_FAILURE;
   }
@@ -5809,8 +5820,10 @@ int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
     } else {
       const enum ElemType from = src->element_type(bid);
       const enum ElemType to = dst->element_type(bid);
-      const ConvertSideKind kind = convert_side_kind(from, to);
-      const int factor = convert_side_factor(kind);
+      const i16 *const split =
+          splits && (*splits)[bid] ? (*splits)[bid]->data() : nullptr;
+      const ConvertSideKind kind = convert_side_kind(from, to, split != nullptr);
+      const int factor = convert_side_factor(kind, from);
       if (kind == kConvertSideUnsupported || factor < 1 ||
           dst->n_elements(bid) != src->n_elements(bid) * static_cast<ptrdiff_t>(factor)) {
         SMESH_ERROR("convert_to: cannot remap sideset \"%s\" from %s to %s\n",
@@ -5821,7 +5834,7 @@ int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
       mapped = (kind == kConvertSideClone)
                    ? clone_sideset(*dst, ss)
                    : expand_sideset_through_convert(*src, *dst, ss, kind, factor,
-                                                    src->n_elements(bid));
+                                                    src->n_elements(bid), split);
     }
     if (!mapped) {
       SMESH_ERROR("convert_to: failed to copy sideset \"%s\"\n",
@@ -5847,7 +5860,7 @@ int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
     if (es->size() > 0) {
       const enum ElemType from = src->element_type(bid);
       const enum ElemType to = dst->element_type(bid);
-      if (convert_side_kind(from, to) != kConvertSideClone) {
+      if (convert_side_kind(from, to, false) != kConvertSideClone) {
         SMESH_ERROR("convert_to: cannot remap edgeset \"%s\" from %s to %s\n",
                     edgesets[i].first.c_str(), type_to_string(from),
                     type_to_string(to));
@@ -5892,11 +5905,8 @@ int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
   return SMESH_SUCCESS;
 }
 
-static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
-    const std::shared_ptr<Mesh> &mesh,
-    const std::map<std::pair<enum ElemType, enum ElemType>,
-                   std::function<void(const Mesh::Block &, Mesh::Block &)>>
-        &cmap) {
+static std::shared_ptr<Mesh>
+convert_to_tet4_serial(const std::shared_ptr<Mesh> &mesh) {
   const int sdim = mesh->spatial_dimension();
   if (sdim != 3) {
     SMESH_ERROR("HEX8→TET4 requires a 3D mesh\n");
@@ -5905,6 +5915,12 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
 
   const size_t n_blocks = mesh->n_blocks();
   const bool multi = n_blocks > 1;
+  const bool all_hex8 = has_only_hex8(*mesh);
+  Tet4Splits splits;
+  if (!all_hex8 && create_tet4_splits(*mesh, splits) != SMESH_SUCCESS) {
+    return nullptr;
+  }
+  const int n_face_centers = all_hex8 ? 6 : 0;
   ptrdiff_t *hex_off =
       (ptrdiff_t *)SMESH_ALLOC((n_blocks + 1) * sizeof(ptrdiff_t));
   ptrdiff_t n_hex = 0;
@@ -5915,12 +5931,6 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
       n_hex += mesh->n_elements(bid);
     } else {
       hex_off[b] = -1;
-      if (!converts_to_tet4(mesh->element_type(bid))) {
-        SMESH_ERROR("Conversion from %s to TET4 is not supported\n",
-                    type_to_string(mesh->element_type(bid)));
-        SMESH_FREE(hex_off);
-        return nullptr;
-      }
     }
   }
 
@@ -5936,11 +5946,8 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
 
   std::vector<SharedBuffer<element_idx_t>> hfts(n_blocks);
   std::vector<SharedBuffer<block_idx_t>> hnbs(n_blocks);
-  for (size_t b = 0; b < n_blocks; ++b) {
+  for (size_t b = 0; all_hex8 && b < n_blocks; ++b) {
     const block_idx_t bid = static_cast<block_idx_t>(b);
-    if (mesh->element_type(bid) != HEX8) {
-      continue;
-    }
     hfts[b] = mesh->half_face_table(bid);
     if (!hfts[b]) {
       SMESH_ERROR("HEX8→TET4: half-face table missing\n");
@@ -5960,11 +5967,8 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
   }
 
   ptrdiff_t n_faces = 0;
-  for (size_t b = 0; b < n_blocks; ++b) {
+  for (size_t b = 0; all_hex8 && b < n_blocks; ++b) {
     const block_idx_t bid = static_cast<block_idx_t>(b);
-    if (mesh->element_type(bid) != HEX8) {
-      continue;
-    }
     const element_idx_t *ht = hfts[b]->data();
     const block_idx_t *hn = multi ? hnbs[b]->data() : nullptr;
     const ptrdiff_t n_e = mesh->n_elements(bid);
@@ -5987,11 +5991,8 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
     }
   }
 
-  for (size_t b = 0; b < n_blocks; ++b) {
+  for (size_t b = 0; all_hex8 && b < n_blocks; ++b) {
     const block_idx_t bid = static_cast<block_idx_t>(b);
-    if (mesh->element_type(bid) != HEX8) {
-      continue;
-    }
     const element_idx_t *ht = hfts[b]->data();
     const block_idx_t *hn = multi ? hnbs[b]->data() : nullptr;
     const ptrdiff_t n_e = mesh->n_elements(bid);
@@ -6055,8 +6056,8 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
       if (mesh->element_type(bid) != HEX8) {
         continue;
       }
-      const element_idx_t *ht = hfts[b]->data();
-      const block_idx_t *hn = multi ? hnbs[b]->data() : nullptr;
+      const element_idx_t *ht = all_hex8 ? hfts[b]->data() : nullptr;
+      const block_idx_t *hn = all_hex8 && multi ? hnbs[b]->data() : nullptr;
       auto soa = mesh->elements(bid)->data();
       const ptrdiff_t n_e = mesh->n_elements(bid);
       for (ptrdiff_t e = 0; e < n_e; ++e) {
@@ -6064,7 +6065,7 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
         for (int d = 0; d < 8; ++d) {
           corner[d] = soa[d][e];
         }
-        for (int s = 0; s < 6; ++s) {
+        for (int s = 0; s < n_face_centers; ++s) {
           const element_idx_t neigh = ht[e * 6 + s];
           block_idx_t nb = bid;
           enum ElemType nt = HEX8;
@@ -6109,7 +6110,7 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
     // const block_idx_t bid = static_cast<block_idx_t>(b);
     auto new_block = std::make_shared<Mesh::Block>();
     new_block->set_name(block->name());
-    if (block->element_type() == HEX8) {
+    if (all_hex8) {
       const ptrdiff_t n_e = block->n_elements();
       auto tets =
           create_host_buffer<idx_t>(4, static_cast<size_t>(n_e) * 24);
@@ -6134,15 +6135,23 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
       new_block->set_element_type(TET4);
       new_block->set_elements(block->elements());
     } else {
-      auto it = cmap.find(std::make_pair(block->element_type(), TET4));
-      if (it == cmap.end()) {
-        SMESH_ERROR("Conversion from %s to TET4 is not supported\n",
-                    type_to_string(block->element_type()));
-        SMESH_FREE(face_of);
-        SMESH_FREE(hex_off);
-        return nullptr;
+      const enum ElemType type = block->element_type();
+      const int n_corners = block->n_nodes_per_element();
+      const ptrdiff_t n_e = block->n_elements();
+      auto tets = create_host_buffer<idx_t>(
+          4, static_cast<size_t>(n_e) * tet4_split_size(type));
+      auto soa = block->elements()->data();
+      const i16 *const split = splits[b]->data();
+      for (ptrdiff_t e = 0; e < n_e; ++e) {
+        idx_t corner[8];
+        for (int d = 0; d < n_corners; ++d) {
+          corner[d] = soa[d][e];
+        }
+        const idx_t cell = type == HEX8 ? cell_base + static_cast<idx_t>(hex_off[b] + e) : 0;
+        emit_tet4_split(type, split[e], corner, cell, e, tets->data());
       }
-      it->second(*block, *new_block);
+      new_block->set_element_type(TET4);
+      new_block->set_elements(tets);
     }
     new_block->inherit_geom_map(block->geom_map());
     blocks.push_back(new_block);
@@ -6151,7 +6160,8 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
   SMESH_FREE(face_of);
   SMESH_FREE(hex_off);
   auto out = std::make_shared<Mesh>(mesh->comm(), blocks, points);
-  if (copy_meta_through_convert(mesh, out, nullptr, 0) != SMESH_SUCCESS) {
+  if (copy_meta_through_convert(mesh, out, nullptr, 0,
+                                all_hex8 ? nullptr : &splits) != SMESH_SUCCESS) {
     return nullptr;
   }
   return out;
@@ -6179,15 +6189,6 @@ std::shared_ptr<Mesh> convert_to(const enum ElemType element_type,
         create_host_buffer<idx_t>(4, block.n_elements() * 3));
     mesh_wedge6_to_3x_tet4(block.n_elements(), block.elements()->data(),
                            new_block.elements()->data());
-  };
-
-  cmap[std::make_pair(PYRAMID5, TET4)] = [](const Mesh::Block &block,
-                                            Mesh::Block &new_block) {
-    new_block.set_element_type(TET4);
-    new_block.set_elements(
-        create_host_buffer<idx_t>(4, block.n_elements() * 2));
-    mesh_pyramid5_to_2x_tet4(block.n_elements(), block.elements()->data(),
-                             new_block.elements()->data());
   };
 
   cmap[std::make_pair(QUAD4, TRI3)] = [](const Mesh::Block &block,
@@ -6291,22 +6292,13 @@ std::shared_ptr<Mesh> convert_to(const enum ElemType element_type,
   cmap[std::make_pair(PROTEUS_WEDGE2601, WEDGE6)] =
       sswedge_block_to_wedge6_block;
 
-  bool hex_to_tet = false;
-  if (element_type == TET4) {
-    for (const auto &block : mesh->blocks()) {
-      if (block && block->element_type() == HEX8) {
-        hex_to_tet = true;
-        break;
-      }
-    }
-  }
+  if (element_type == TET4 && converts_to_tet4_with_neighbours(*mesh)) {
 #ifdef SMESH_ENABLE_MPI
-  if (hex_to_tet && mesh->is_distributed()) {
-    return MeshTransformsDistributed::convert_hex8_to_quality_tet4(mesh);
-  }
+    if (mesh->is_distributed()) {
+      return MeshTransformsDistributed::convert_to_tet4(mesh);
+    }
 #endif
-  if (hex_to_tet) {
-    return convert_hex8_to_quality_tet4_serial(mesh, cmap);
+    return convert_to_tet4_serial(mesh);
   }
 
   std::vector<std::shared_ptr<Mesh::Block>> blocks;
