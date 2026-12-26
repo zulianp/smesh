@@ -2858,12 +2858,6 @@ std::shared_ptr<Mesh::NodeToNodeGraph>
 Mesh::create_node_to_node_graph(const enum ElemType element_type) {
   if (is_semistructured_type(element_type)) {
     const enum ElemType want = ss_source_family(element_type);
-    if (want != HEX8 && want != TET4 && want != QUAD4) {
-      SMESH_ERROR(
-          "create_node_to_node_graph: SS family %s is not implemented\n",
-          type_to_string(want));
-      return nullptr;
-    }
     for (size_t b = 0; b < n_blocks(); ++b) {
       const enum ElemType t = this->element_type(static_cast<block_idx_t>(b));
       if (!is_semistructured_type(t) || ss_source_family(t) != want) {
@@ -2936,7 +2930,19 @@ int Mesh::initialize_node_to_node_graph() {
 
   SMESH_TRACE_SCOPE("Mesh::initialize_node_to_node_graph");
 
-  impl_->crs_graph = std::make_shared<NodeToNodeGraph>();
+  // The nodes of a micro element are coupled, not all those of its macro element.
+  if (is_semistructured_type(this->element_type(0)) &&
+      !(n_blocks() == 1 && is_hex_ss_family(this->element_type(0)))) {
+    auto linear = ss_to_linear(std::make_shared<Mesh>(
+        Communicator::self(), impl_->blocks, impl_->points));
+    if (!linear) {
+      SMESH_ERROR("node_to_node_graph: every block or none must be "
+                  "semi-structured\n");
+      return SMESH_FAILURE;
+    }
+    impl_->crs_graph = linear->node_to_node_graph();
+    return SMESH_SUCCESS;
+  }
 
   count_t *rowptr{nullptr};
   idx_t *colidx{nullptr};
@@ -2949,49 +2955,18 @@ int Mesh::initialize_node_to_node_graph() {
           this->n_elements(0), this->n_nodes(), this->elements(0)->data(),
           &rowptr, &colidx);
 
-    } else if (is_semistructured_type(element_type)) {
-      // The other semi-structured families have no micro-element graph of
-      // their own; the multi-block builder couples every node of a macro
-      // element, which is the micro graph at level 1 and a superset above.
-      ptrdiff_t n_elements = this->n_elements(0);
-      idx_t **elements = this->elements(0)->data();
-      create_multiblock_crs_graph(1, &element_type, &n_elements, &elements,
-                                  this->n_nodes(), &rowptr, &colidx);
     } else {
       create_crs_graph_for_elem_type(this->element_type(0), this->n_elements(0),
                                      this->n_nodes(), this->elements(0)->data(),
                                      &rowptr, &colidx);
     }
   } else {
-    bool all_ss = true;
-    bool any_ss = false;
-    bool mixed_ss = false;
-    enum ElemType ss_family = INVALID;
     for (auto &block : impl_->blocks) {
-      const enum ElemType t = block->element_type();
-      if (is_semistructured_type(t)) {
-        any_ss = true;
-        const enum ElemType family = ss_source_family(t);
-        if (ss_family == INVALID) {
-          ss_family = family;
-        } else if (family != ss_family) {
-          mixed_ss = true;
-        }
-      } else {
-        all_ss = false;
+      if (is_semistructured_type(block->element_type())) {
+        SMESH_ERROR("node_to_node_graph: every block or none must be "
+                    "semi-structured\n");
+        return SMESH_FAILURE;
       }
-    }
-
-    if (any_ss && !all_ss) {
-      SMESH_ERROR("Mixed semi-structured and unstructured blocks are not "
-                  "supported for node_to_node_graph\n");
-      return SMESH_FAILURE;
-    }
-    if (all_ss && (mixed_ss || (ss_family != HEX8 && ss_family != TET4 &&
-                                ss_family != QUAD4))) {
-      SMESH_ERROR("Semistructured multi-block graph is implemented for "
-                  "homogeneous HEX/TET/QUAD only\n");
-      return SMESH_FAILURE;
     }
     // AoS to SoA
     std::vector<enum ElemType> element_types;
@@ -3071,11 +3046,56 @@ std::shared_ptr<Mesh::NodeToNodeGraph> Mesh::edge_graph() {
   return impl_->edge_graph;
 }
 
+/// The entries right of the diagonal.
+static std::shared_ptr<Mesh::NodeToNodeGraph>
+upper_triangular(const Mesh::NodeToNodeGraph &graph) {
+  const ptrdiff_t n = graph.n_nodes();
+  const count_t *const rowptr = graph.rowptr()->data();
+  const idx_t *const colidx = graph.colidx()->data();
+
+  auto upper_rowptr = create_host_buffer<count_t>(n + 1);
+  count_t *const u_rowptr = upper_rowptr->data();
+  u_rowptr[0] = 0;
+#pragma omp parallel for schedule(static)
+  for (ptrdiff_t i = 0; i < n; ++i) {
+    count_t n_right = 0;
+    for (count_t k = rowptr[i]; k < rowptr[i + 1]; ++k) {
+      n_right += colidx[k] > i;
+    }
+    u_rowptr[i + 1] = n_right;
+  }
+  for (ptrdiff_t i = 0; i < n; ++i) {
+    u_rowptr[i + 1] += u_rowptr[i];
+  }
+
+  auto upper_colidx = create_host_buffer<idx_t>(u_rowptr[n]);
+  idx_t *const u_colidx = upper_colidx->data();
+#pragma omp parallel for schedule(static)
+  for (ptrdiff_t i = 0; i < n; ++i) {
+    count_t at = u_rowptr[i];
+    for (count_t k = rowptr[i]; k < rowptr[i + 1]; ++k) {
+      if (colidx[k] > i) {
+        u_colidx[at++] = colidx[k];
+      }
+    }
+  }
+  return std::make_shared<Mesh::NodeToNodeGraph>(upper_rowptr, upper_colidx);
+}
+
 std::shared_ptr<Mesh::NodeToNodeGraph>
 Mesh::node_to_node_graph_upper_triangular() {
   if (impl_->crs_graph_upper_triangular)
     return impl_->crs_graph_upper_triangular;
   SMESH_TRACE_SCOPE("Mesh::node_to_node_graph_upper_triangular");
+
+  if (is_semistructured_type(this->element_type(0))) {
+    auto graph = node_to_node_graph();
+    if (!graph) {
+      return nullptr;
+    }
+    impl_->crs_graph_upper_triangular = upper_triangular(*graph);
+    return impl_->crs_graph_upper_triangular;
+  }
 
   count_t *rowptr{nullptr};
   idx_t *colidx{nullptr};

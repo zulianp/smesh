@@ -1948,6 +1948,49 @@ static int test_refine_level_one_types() {
     return SMESH_TEST_SUCCESS;
 }
 
+/// The graph couples the nodes of the micro elements, whatever the element and the number of blocks.
+static int test_graph_of_refined_meshes() {
+    auto self = Communicator::self();
+    const std::vector<std::shared_ptr<Mesh>> meshes = {Mesh::create_cube(self, HEX8, 3, 2, 2),
+                                                       Mesh::create_tet4_cube(self, 2, 2, 2),
+                                                       extrude(Mesh::create_tri3_square(self, 2, 2), 1, 2),
+                                                       Mesh::create_square(self, QUAD4, 3, 2)};
+    for (const auto &mesh : meshes) {
+        for (const int level : {1, 2, 4}) {
+            for (const bool split : {false, true}) {
+                auto ss = to_semistructured(level, split ? arranged(mesh, false, true) : mesh);
+                SMESH_TEST_ASSERT(ss != nullptr);
+                std::vector<std::set<idx_t>> rows(static_cast<size_t>(ss->n_nodes()));
+                auto                         linear = ss_to_linear(ss);
+                for (size_t b = 0; b < linear->n_blocks(); ++b) {
+                    auto       block = linear->block(b);
+                    const auto nodes = block->elements()->data();
+                    for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
+                        for (int i = 0; i < block->n_nodes_per_element(); ++i) {
+                            for (int j = 0; j < block->n_nodes_per_element(); ++j) rows[nodes[i][e]].insert(nodes[j][e]);
+                        }
+                    }
+                }
+                auto graph = ss->node_to_node_graph();
+                auto upper = ss->node_to_node_graph_upper_triangular();
+                SMESH_TEST_ASSERT(graph && upper);
+                SMESH_TEST_EQ(graph->n_nodes(), ss->n_nodes());
+                SMESH_TEST_EQ(upper->n_nodes(), ss->n_nodes());
+                for (ptrdiff_t i = 0; i < ss->n_nodes(); ++i) {
+                    const auto &row   = rows[static_cast<size_t>(i)];
+                    const auto  begin = graph->rowptr()->data();
+                    const auto  right = upper->rowptr()->data();
+                    SMESH_TEST_ASSERT(std::vector<idx_t>(row.begin(), row.end()) ==
+                                      std::vector<idx_t>(graph->colidx()->data() + begin[i], graph->colidx()->data() + begin[i + 1]));
+                    SMESH_TEST_ASSERT(std::vector<idx_t>(row.upper_bound(static_cast<idx_t>(i)), row.end()) ==
+                                      std::vector<idx_t>(upper->colidx()->data() + right[i], upper->colidx()->data() + right[i + 1]));
+                }
+            }
+        }
+    }
+    return SMESH_TEST_SUCCESS;
+}
+
 /// The blocks of a mesh have the nodes of their common faces in common.
 static int test_promote_blocks() {
     auto self = Communicator::self();
@@ -2168,6 +2211,7 @@ int main(int argc, char **argv) {
     SMESH_RUN_TEST(test_serial_trishell3_refine);
     SMESH_RUN_TEST(test_refine_level_one_types);
     SMESH_RUN_TEST(test_promote_blocks);
+    SMESH_RUN_TEST(test_graph_of_refined_meshes);
     SMESH_RUN_TEST(test_conversion_to_tet4_conforms);
     SMESH_RUN_TEST(test_sides_inside_the_mesh_are_taken_once);
     SMESH_RUN_TEST(test_mpi_hex8_refine);
