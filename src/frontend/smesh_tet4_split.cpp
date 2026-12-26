@@ -2,11 +2,10 @@
 
 #include "smesh_conversion.hpp"
 #include "smesh_semistructured.hpp"
+#include "smesh_side_claims.hpp"
 #include "smesh_tracer.hpp"
 
 #ifdef SMESH_ENABLE_MPI
-#include "smesh_alltoallv.impl.hpp"
-#include "smesh_decompose.hpp"
 #include "smesh_distributed_base.hpp"
 #endif
 
@@ -16,85 +15,25 @@
 namespace smesh {
 
 #ifdef SMESH_ENABLE_MPI
-/// found[i]: whether one of the ranks has queries[i] among its triangles. The rank of the first, smallest
-/// corner answers.
-static int find_triangles(MPI_Comm                                     comm,
-                          const ptrdiff_t                              n_nodes_global,
+/// found[i]: whether one of the ranks has queries[i] among its triangles.
+static int find_triangles(const Mesh                                  &mesh,
                           const std::vector<TriangleKey<large_idx_t>> &triangles,
                           const std::vector<TriangleKey<large_idx_t>> &queries,
                           std::vector<char>                           &found) {
-    int size = 1;
-    MPI_Comm_size(comm, &size);
-    using Keys                  = std::vector<TriangleKey<large_idx_t>>;
-    constexpr i64   max_chunk   = static_cast<i64>(1) << 20;
-    const ptrdiff_t n_space_pad = std::max<ptrdiff_t>(n_nodes_global, size);
-
-    // The keys at the ranks that answer for them; `slot` is where each one was sent from
-    const auto route = [&](const Keys              &keys,
-                           std::vector<i64>        &send_count,
-                           std::vector<i64>        &send_displs,
-                           std::vector<i64>        &recv_count,
-                           std::vector<i64>        &recv_displs,
-                           std::vector<ptrdiff_t>  &slot,
-                           Keys                    &recv) {
-        const auto owner = [&](const TriangleKey<large_idx_t> &key) { return rank_owner(n_space_pad, (ptrdiff_t)key[0], size); };
-        send_count.assign((size_t)size, 0);
-        recv_count.assign((size_t)size, 0);
-        send_displs.assign((size_t)size + 1, 0);
-        recv_displs.assign((size_t)size + 1, 0);
-        for (const auto &key : keys) {
-            send_count[(size_t)owner(key)]++;
-        }
-        SMESH_MPI_CATCH(MPI_Alltoall(send_count.data(), 1, mpi_type<i64>(), recv_count.data(), 1, mpi_type<i64>(), comm));
-        for (int r = 0; r < size; ++r) {
-            send_displs[(size_t)r + 1] = send_displs[(size_t)r] + send_count[(size_t)r];
-            recv_displs[(size_t)r + 1] = recv_displs[(size_t)r] + recv_count[(size_t)r];
-        }
-        Keys             send(keys.size());
-        std::vector<i64> next(send_displs.begin(), send_displs.end() - 1);
-        slot.resize(keys.size());
-        for (size_t i = 0; i < keys.size(); ++i) {
-            slot[i]               = (ptrdiff_t)next[(size_t)owner(keys[i])]++;
-            send[(size_t)slot[i]] = keys[i];
-        }
-        recv.resize((size_t)recv_displs[(size_t)size]);
-        return all_to_allv_64v(reinterpret_cast<const large_idx_t *>(send.data()),
-                               send_count.data(),
-                               send_displs.data(),
-                               reinterpret_cast<large_idx_t *>(recv.data()),
-                               recv_count.data(),
-                               recv_displs.data(),
-                               3,
-                               comm,
-                               max_chunk);
-    };
-
-    std::vector<i64>       send_count, send_displs, recv_count, recv_displs;
-    std::vector<ptrdiff_t> slot;
-    Keys                   here, asked;
-    if (route(triangles, send_count, send_displs, recv_count, recv_displs, slot, here) != SMESH_SUCCESS ||
-        route(queries, send_count, send_displs, recv_count, recv_displs, slot, asked) != SMESH_SUCCESS) {
-        return SMESH_FAILURE;
+    std::vector<SideClaim>   claims;
+    std::vector<large_idx_t> smallest;
+    claims.reserve(triangles.size() + queries.size());
+    for (const auto &t : triangles) {
+        claims.push_back({{t[0], t[1], t[2], SideClaim::no_corner}, 0});
     }
-    std::sort(here.begin(), here.end());
-
-    std::vector<int> answer(asked.size()), reply(queries.size());
-    for (size_t i = 0; i < asked.size(); ++i) {
-        answer[i] = std::binary_search(here.begin(), here.end(), asked[i]);
+    for (const auto &t : queries) {
+        claims.push_back({{t[0], t[1], t[2], SideClaim::no_corner}, 1});
     }
-    if (all_to_allv_64v(answer.data(),
-                        recv_count.data(),
-                        recv_displs.data(),
-                        reply.data(),
-                        send_count.data(),
-                        send_displs.data(),
-                        1,
-                        comm,
-                        max_chunk) != SMESH_SUCCESS) {
+    if (smallest_side_claims(mesh, claims, smallest) != SMESH_SUCCESS) {
         return SMESH_FAILURE;
     }
     for (size_t i = 0; i < queries.size(); ++i) {
-        found[i] = (char)reply[(size_t)slot[i]];
+        found[i] = smallest[triangles.size() + i] == 0;
     }
     return SMESH_SUCCESS;
 }
@@ -135,7 +74,7 @@ int find_cut_quads(Mesh &mesh, CutQuads &cut) {
                 hft.data(),
                 [mapping](const idx_t node) { return mapping[node]; },
                 [&](const Keys &triangles, const Keys &queries, std::vector<char> &found) {
-                    return find_triangles(mesh.comm()->get(), dist->n_nodes_global(), triangles, queries, found);
+                    return find_triangles(mesh, triangles, queries, found);
                 },
                 cut);
     }

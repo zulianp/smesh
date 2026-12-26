@@ -1816,7 +1816,8 @@ struct WholeMesh {
         for (size_t b = 0; b < mesh.n_blocks(); ++b) {
             const ptrdiff_t n = mpi ? mesh.block(b)->n_elements_owned() : mesh.block(b)->n_elements();
             for (ptrdiff_t e = 0; e < n; ++e) {
-                for (int s = 0; s < elem_num_sides(mesh.block(b)->element_type()); ++s) add(mesh, b, e, s);
+                const auto type = mesh.block(b)->element_type();
+                for (int s = 0; s < elem_num_sides(is_semistructured_type(type) ? ss_source_family(type) : type); ++s) add(mesh, b, e, s);
             }
         }
         gather(mesh);
@@ -1824,11 +1825,15 @@ struct WholeMesh {
 
     void add(Mesh &mesh, const size_t b, const ptrdiff_t e, const int s) {
         const large_idx_t *map = mesh.is_distributed() ? mesh.distributed()->node_mapping()->data() : nullptr;
-        LocalSideTable     lst;
-        lst.fill(mesh.block(b)->element_type());
+        const auto         type   = mesh.block(b)->element_type();
+        const auto         family = is_semistructured_type(type) ? ss_source_family(type) : type;
+        int                corners[8] = {0, 1, 2, 3, 4, 5, 6, 7}, n_corners = 0;
+        if (is_semistructured_type(type)) ss_source_family_corners(family, semistructured_level(type), corners, &n_corners);
+        LocalSideTable lst;
+        lst.fill(family);
         SideGids side = {-1, -1, -1, -1};
         for (int k = 0; k < lst.nnxs_side[s]; ++k) {
-            const idx_t node             = mesh.block(b)->elements()->data()[lst(s, k)][e];
+            const idx_t node             = mesh.block(b)->elements()->data()[corners[lst(s, k)]][e];
             side[static_cast<size_t>(k)] = map ? map[node] : node;
         }
         sides.push_back(side);
@@ -1904,6 +1909,79 @@ struct WholeMesh {
         return ret;
     }
 };
+
+/// A side inside the mesh has an element on both sides. A selection takes it once, from the element it has in
+/// the whole mesh, also where the two are different ranks', and where a hexahedron meets two tetrahedra.
+static int test_sides_inside_the_mesh_are_taken_once() {
+    auto comm = Communicator::world();
+    auto self = Communicator::self();
+    using Source = std::pair<std::string, std::function<std::shared_ptr<Mesh>()>>;
+    const std::vector<Source> cases = {{"HEX8", [&] { return Mesh::create_hex8_cube(self, 4, 4, 4); }},
+                                       {"TET4", [&] { return Mesh::create_tet4_cube(self, 4, 4, 4); }},
+                                       {"HEX8 + TET4", [&] { return Mesh::create_hex8_tet4_cube(self, 4, 4, 4); }}};
+
+    int token = 0;
+    if (comm->rank() == 0) {
+        token = static_cast<int>(std::time(nullptr)) + 15485863;
+    }
+    comm->broadcast(&token, 1, 0);
+
+    int failures = 0, id = 0;
+    for (const auto &c : cases) {
+        for (const bool scattered : {false, true}) {
+            const Path path = make_tmp_path(("smesh_mpi_inside_" + std::to_string(id++)).c_str(), token);
+            if (comm->rank() == 0) {
+                std::filesystem::remove_all(path.to_string());
+                SMESH_TEST_ASSERT(arranged(c.second(), scattered, false)->write(path) == SMESH_SUCCESS);
+            }
+            comm->barrier();
+            for (const int level : {1, 2}) {
+                std::shared_ptr<Mesh> meshes[2] = {Mesh::create_from_file(self, path), Mesh::create_from_file(comm, path)};
+                if (level > 1) {
+                    for (auto &mesh : meshes) mesh = to_semistructured(level, mesh);
+                }
+                for (int plane = 0; plane < 9; ++plane) {
+                    std::array<double, 2> found[2];
+                    for (int m = 0; m < 2; ++m) {
+                        const geom_t at = static_cast<geom_t>(plane % 3 + 1) / 4;
+                        WholeMesh    whole(*meshes[m]);
+                        whole.sides.clear();
+                        for (const auto &ss :
+                             Sideset::create_from_plane(meshes[m], plane / 3 == 0, plane / 3 == 1, plane / 3 == 2, at, 1e-5)) {
+                            for (ptrdiff_t i = 0; i < ss->size(); ++i) {
+                                whole.add(*meshes[m], static_cast<size_t>(ss->block_id()), ss->parent()->data()[i], ss->lfi()->data()[i]);
+                            }
+                        }
+#ifdef SMESH_ENABLE_MPI
+                        if (meshes[m]->is_distributed()) whole.gather_sides(comm->get());
+#endif
+                        found[m] = whole.measure(whole.sides);
+                    }
+                    const bool ok = std::abs(found[0][0] - 1) < 1e-5 && std::abs(found[1][0] - 1) < 1e-5 &&
+                                    std::abs(found[0][1] - found[1][1]) < 1e-5;
+                    failures += !ok;
+                    if (!ok && comm->rank() == 0) {
+                        std::printf("%s%s, level %d, plane %d: area %g, moment %g; on one rank %g, %g\n",
+                                    c.first.c_str(),
+                                    scattered ? ", scattered" : "",
+                                    level,
+                                    plane,
+                                    found[1][0],
+                                    found[1][1],
+                                    found[0][0],
+                                    found[0][1]);
+                    }
+                }
+            }
+            comm->barrier();
+            if (comm->rank() == 0) {
+                std::filesystem::remove_all(path.to_string());
+            }
+        }
+    }
+    SMESH_TEST_EQ(failures, 0);
+    return SMESH_TEST_SUCCESS;
+}
 
 /// Two pyramids on one base, whose corners they count from different ones.
 static std::shared_ptr<Mesh> create_two_pyramids() {
@@ -2023,6 +2101,7 @@ int main(int argc, char **argv) {
     SMESH_UNIT_TEST_INIT(argc, argv);
     SMESH_RUN_TEST(test_serial_trishell3_refine);
     SMESH_RUN_TEST(test_conversion_to_tet4_conforms);
+    SMESH_RUN_TEST(test_sides_inside_the_mesh_are_taken_once);
     SMESH_RUN_TEST(test_mpi_hex8_refine);
     SMESH_RUN_TEST(test_mpi_tet4_refine);
     SMESH_RUN_TEST(test_mpi_tri3_refine);

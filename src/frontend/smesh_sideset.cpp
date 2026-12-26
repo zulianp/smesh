@@ -9,6 +9,7 @@
 #include "smesh_read.hpp"
 #include "smesh_refine.hpp"
 #include "smesh_semistructured.hpp"
+#include "smesh_side_claims.hpp"
 #include "smesh_sidesets.hpp"
 #include "smesh_sort.hpp"
 #include "smesh_sshex8_graph.hpp"
@@ -28,6 +29,7 @@
 #include "smesh_distributed_write.hpp"
 #endif
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -244,65 +246,58 @@ namespace smesh {
         return sidesets;
     }
 
-    static void fill_side_node_key(const bool            is_ss,
-                                   const int            *corners,
-                                   const LocalSideTable &lst,
-                                   idx_t *const *const   elems,
-                                   const element_idx_t   e,
-                                   const i16             s,
-                                   idx_t *const          key,
-                                   int                  *nn) {
-        *nn = lst.nnxs_side[s];
-        for (int ln = 0; ln < *nn; ++ln) {
-            const int soa_row = is_ss ? corners[lst(s, ln)] : lst(s, ln);
-            key[ln]           = elems[soa_row][e];
-        }
-        sort(key, (size_t)*nn);
-        for (int ln = *nn; ln < LocalSideTable::MAX_NUM_NODES_PER_SIDE; ++ln) {
-            key[ln] = invalid_idx<idx_t>();
+    static int side_num_corners(const enum ElemType family, const int s) {
+        switch (side_type(family, s)) {
+            case NODE1:
+                return 1;
+            case EDGE2:
+            case EDGE3:
+            case EDGESHELL2:
+            case EDGESHELL3:
+            case BEAM2:
+                return 2;
+            case TRI3:
+            case TRI6:
+            case TRI10:
+            case MACRO_TRI3:
+                return 3;
+            default:
+                return 4;
         }
     }
 
-    /// Keep one copy of each unique face (sorted corner node ids). Owner is
-    /// (block_id, parent, lfi) lexicographic — block index ascending, then local
-    /// parent, then local side. Selector-only faces with no mate are kept.
+    /// Keep one of the sides that lie on each other, where a selection is inside the mesh: that of the smallest
+    /// (block, element, side), by the elements' numbers in the whole mesh, also if the other is another rank's.
+    /// Of a quadrilateral and the triangles on it, the quadrilateral. Collective.
     static std::vector<std::shared_ptr<Sideset>> dedup_sidesets_shared_faces(
             const std::shared_ptr<Mesh>           &mesh,
             std::vector<std::shared_ptr<Sideset>>  sidesets) {
-        static const int NN = LocalSideTable::MAX_NUM_NODES_PER_SIDE;
-        const size_t     n_ss = sidesets.size();
+        const bool   distributed = mesh->is_distributed();
+        const size_t n_ss        = sidesets.size();
 
-        ptrdiff_t n_rec = 0;
-        for (size_t i = 0; i < n_ss; ++i) {
-            if (sidesets[i]) {
-                n_rec += sidesets[i]->size();
+        // Quadrilaterals look for triangles only where there can be some.
+        bool triangles = false, quadrilaterals = false;
+        for (size_t b = 0; b < mesh->n_blocks(); ++b) {
+            const enum ElemType et     = mesh->block(b)->element_type();
+            const enum ElemType family = is_semistructured_type(et) ? ss_source_family(et) : et;
+            LocalSideTable      lst;
+            if (lst.fill(family) == SMESH_SUCCESS) {
+                for (int s = 0; s < elem_num_sides(family); ++s) {
+                    triangles |= side_num_corners(family, s) == 3;
+                    quadrilaterals |= side_num_corners(family, s) == 4;
+                }
             }
         }
-        if (n_rec == 0) {
-            return sidesets;
-        }
+        const bool mixed = triangles && quadrilaterals;
 
-        auto nodes   = create_host_buffer<idx_t>((size_t)n_rec * (size_t)NN);
-        auto nn      = create_host_buffer<i16>((size_t)n_rec);
-        auto b       = create_host_buffer<block_idx_t>((size_t)n_rec);
-        auto e       = create_host_buffer<element_idx_t>((size_t)n_rec);
-        auto s       = create_host_buffer<i16>((size_t)n_rec);
-        auto ss_i    = create_host_buffer<i32>((size_t)n_rec);
-        auto local_i = create_host_buffer<i64>((size_t)n_rec);
-        auto order   = create_host_buffer<i64>((size_t)n_rec);
-
-        idx_t         *const d_nodes   = nodes->data();
-        i16           *const d_nn      = nn->data();
-        block_idx_t   *const d_b       = b->data();
-        element_idx_t *const d_e       = e->data();
-        i16           *const d_s       = s->data();
-        i32           *const d_ss_i    = ss_i->data();
-        i64           *const d_local_i = local_i->data();
-
-        ptrdiff_t w = 0;
+        std::vector<SideClaim> claims;
+        std::vector<size_t>    own_claim;
+        std::vector<ptrdiff_t> ss_off(n_ss + 1, 0);
         for (size_t i = 0; i < n_ss; ++i) {
-            const auto &ss = sidesets[i];
-            if (!ss || ss->size() == 0) {
+            const auto     &ss  = sidesets[i];
+            const ptrdiff_t n_s = ss ? ss->size() : 0;
+            ss_off[i + 1]       = ss_off[i] + n_s;
+            if (n_s == 0) {
                 continue;
             }
             const element_idx_t *parent = ss->parent()->data();
@@ -316,75 +311,54 @@ namespace smesh {
             if (is_ss) {
                 ss_source_family_corners(family, semistructured_level(et), corners, &n_corners);
             }
-            (void)n_corners;
             LocalSideTable lst;
             if (lst.fill(family) != SMESH_SUCCESS) {
                 LocalSideTable::report_unsupported("dedup_sidesets_shared_faces", family);
                 return {};
             }
-            idx_t *const *const elems = block->elements()->data();
-            const ptrdiff_t     n_s   = ss->size();
-            const block_idx_t   bid   = ss->block_id();
+            idx_t *const *const elems    = block->elements()->data();
+            const auto          node_ids = distributed ? mesh->distributed()->node_mapping() : nullptr;
+            const auto          elem_ids = distributed ? block->element_mapping() : nullptr;
             for (ptrdiff_t j = 0; j < n_s; ++j) {
-                int nni = 0;
-                fill_side_node_key(is_ss, corners, lst, elems, parent[j], lfi[j], d_nodes + w * NN, &nni);
-                d_nn[w]      = (i16)nni;
-                d_b[w]       = bid;
-                d_e[w]       = parent[j];
-                d_s[w]       = lfi[j];
-                d_ss_i[w]    = (i32)i;
-                d_local_i[w] = (i64)j;
-                ++w;
+                const element_idx_t e  = parent[j];
+                const int           s  = lfi[j];
+                const int           nc = side_num_corners(family, s);
+
+                large_idx_t c[4];
+                for (int k = 0; k < nc; ++k) {
+                    const idx_t node = elems[is_ss ? corners[lst(s, k)] : lst(s, k)][e];
+                    c[k]             = node_ids ? node_ids->data()[node] : (large_idx_t)node;
+                }
+                const large_idx_t claim = ((large_idx_t)(nc == 3) << 59) | ((large_idx_t)ss->block_id() << 43) |
+                                          ((elem_ids ? elem_ids->data()[e] : (large_idx_t)e) << 3) | (large_idx_t)s;
+                const auto offer = [&](const int n, const int k0, const int k1, const int k2, const int k3) {
+                    const int k[4] = {k0, k1, k2, k3};
+                    SideClaim ret  = {{SideClaim::no_corner, SideClaim::no_corner, SideClaim::no_corner, SideClaim::no_corner}, claim};
+                    for (int l = 0; l < n; ++l) {
+                        ret.corners[(size_t)l] = c[k[l]];
+                    }
+                    std::sort(ret.corners.begin(), ret.corners.begin() + n);
+                    claims.push_back(ret);
+                };
+                own_claim.push_back(claims.size());
+                offer(nc, 0, 1, 2, 3);
+                if (mixed && nc == 4) {
+                    offer(3, 0, 1, 2, -1);
+                    offer(3, 0, 2, 3, -1);
+                    offer(3, 1, 2, 3, -1);
+                    offer(3, 1, 3, 0, -1);
+                }
             }
         }
 
-        auto same_face = [&](const i64 a, const i64 b) -> int {
-            if (d_nn[a] != d_nn[b]) {
-                return 0;
-            }
-            const idx_t *na = d_nodes + a * NN;
-            const idx_t *nb = d_nodes + b * NN;
-            for (int k = 0; k < d_nn[a]; ++k) {
-                if (na[k] != nb[k]) {
-                    return 0;
-                }
-            }
-            return 1;
-        };
-
-        argsort(n_rec, order->data(), [&](const i64 a, const i64 b) {
-            if (d_nn[a] != d_nn[b]) {
-                return d_nn[a] < d_nn[b];
-            }
-            const idx_t *na = d_nodes + a * NN;
-            const idx_t *nb = d_nodes + b * NN;
-            for (int k = 0; k < d_nn[a]; ++k) {
-                if (na[k] != nb[k]) {
-                    return na[k] < nb[k];
-                }
-            }
-            if (d_b[a] != d_b[b]) {
-                return d_b[a] < d_b[b];
-            }
-            if (d_e[a] != d_e[b]) {
-                return d_e[a] < d_e[b];
-            }
-            return d_s[a] < d_s[b];
-        });
-
-        const i64 *const d_ord = order->data();
-        auto             keep  = create_host_buffer<u8>((size_t)n_rec);
-        u8 *const        d_keep = keep->data();
-        std::vector<ptrdiff_t> ss_off(n_ss + 1, 0);
-        for (size_t i = 0; i < n_ss; ++i) {
-            ss_off[i + 1] = ss_off[i] + (sidesets[i] ? sidesets[i]->size() : 0);
+        std::vector<large_idx_t> smallest;
+        if (smallest_side_claims(*mesh, claims, smallest) != SMESH_SUCCESS) {
+            SMESH_ERROR("Unable to match the sides of a sideset!\n");
+            return {};
         }
-
-        for (ptrdiff_t i = 0; i < n_rec; ++i) {
-            const i64 oi = d_ord[i];
-            if (i == 0 || !same_face(oi, d_ord[i - 1])) {
-                d_keep[ss_off[(size_t)d_ss_i[oi]] + (ptrdiff_t)d_local_i[oi]] = 1;
-            }
+        std::vector<u8> keep(own_claim.size());
+        for (size_t r = 0; r < keep.size(); ++r) {
+            keep[r] = smallest[own_claim[r]] == claims[own_claim[r]].claim;
         }
 
         for (size_t i = 0; i < n_ss; ++i) {
@@ -393,7 +367,7 @@ namespace smesh {
                 continue;
             }
             const ptrdiff_t      n_sides = ss->size();
-            const u8            *keep_i  = d_keep + ss_off[i];
+            const u8            *keep_i  = keep.data() + ss_off[i];
             ptrdiff_t            n_keep  = 0;
             for (ptrdiff_t j = 0; j < n_sides; ++j) {
                 n_keep += keep_i[j];

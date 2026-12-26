@@ -60,6 +60,9 @@ namespace smesh {
                                                block_idx_t                          block_id        = 0,
                                                const SharedBuffer<large_idx_t>     &element_mapping = nullptr);
 
+        /// The sides whose barycenter is selected. Inside the mesh a side has an element on both sides: the one
+        /// of the smaller block, then of the smaller number, has it. Collective, also create_from_batch_selector
+        /// and create_from_plane.
         static std::vector<std::shared_ptr<Sideset>> create_from_selector(
                 const std::shared_ptr<Mesh>                                         &mesh,
                 const std::function<bool(const geom_t, const geom_t, const geom_t)> &selector,
