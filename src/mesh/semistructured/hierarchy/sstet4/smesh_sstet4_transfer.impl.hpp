@@ -4,6 +4,9 @@
 #include "smesh_base.hpp"
 #include "smesh_sstet4.hpp"
 
+#include <algorithm>
+#include <limits>
+
 namespace smesh {
 namespace sstet4_transfer {
 
@@ -105,7 +108,8 @@ namespace sstet4_transfer {
         w[3] = det3(ax, ay, az, bx, by, bz, qx, qy, qz) / den;
         w[0] = T(1) - w[1] - w[2] - w[3];
 
-        const T tol = T(1e-10);
+        // At the least the rounding of T
+        const T tol = std::max(T(1e-10), 16 * std::numeric_limits<T>::epsilon());
         return w[0] >= -tol && w[1] >= -tol && w[2] >= -tol && w[3] >= -tol && w[0] <= T(1) + tol &&
                w[1] <= T(1) + tol && w[2] <= T(1) + tol && w[3] <= T(1) + tol;
     }
