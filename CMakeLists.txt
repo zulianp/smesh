@@ -354,6 +354,28 @@ if(SMESH_ENABLE_TESTING)
         list(FILTER _smesh_test_sources EXCLUDE REGEX "/src/distributed/")
     endif()
 
+    # Tests that compare a distributed mesh with a serial one where they have several ranks: run as the *_mpi_test.
+    set(_smesh_tests_on_ranks
+        block_selective_read_test
+        communicator_allgather_test
+        geom_map_test
+        hex8_cube_create_distributed_test
+        multiblock_ss_packed_test
+        owned_elements_owned_nodes_test
+        packed_mesh_distributed_test
+        parallel_create_mesh_test
+        parallel_multiblock_read_test
+        parallel_multiblock_topology_test
+        parallel_sfc_test
+        parallel_ss_sideset_test
+        parallel_to_semistructured_test
+        parallel_transforms_test
+        random_distribution_roundtrip_test
+        skin_sideset_serial_parallel_test
+        smesh_2d_parity_test
+        smesh_parametrization_test
+    )
+
     foreach(_test_source IN LISTS _smesh_test_sources)
         get_filename_component(_test_target "${_test_source}" NAME_WE)
 
@@ -364,7 +386,7 @@ if(SMESH_ENABLE_TESTING)
             find_package(Threads REQUIRED)
             target_link_libraries("${_test_target}" PRIVATE Threads::Threads)
         endif()
-        if(SMESH_ENABLE_MPI AND _test_target MATCHES "_mpi_test$")
+        if(SMESH_ENABLE_MPI AND (_test_target MATCHES "_mpi_test$" OR _test_target IN_LIST _smesh_tests_on_ranks))
             # Run once per rank count (SMESH_MPI_TEST_NPROCS), e.g. smz_roundtrip_mpi_test_np3.
             foreach(_np IN LISTS SMESH_MPI_TEST_NPROCS)
                 add_test(NAME "${_test_target}_np${_np}"
