@@ -430,24 +430,6 @@ static std::shared_ptr<Mesh> refine_edges_once(const std::shared_ptr<Mesh> &mesh
 static constexpr int quad4_promote_edges[4][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}};
 static constexpr int tet4_promote_faces[4][3]  = {{0, 1, 3}, {1, 2, 3}, {0, 3, 2}, {0, 2, 1}};
 
-static int unordered_pair_slot(int a, int b, const int n_macro) {
-    if (a > b) {
-        const int tmp = a;
-        a             = b;
-        b             = tmp;
-    }
-    int k = 0;
-    for (int i = 0; i < n_macro; ++i) {
-        for (int j = i + 1; j < n_macro; ++j) {
-            if (i == a && j == b) {
-                return k;
-            }
-            ++k;
-        }
-    }
-    return -1;
-}
-
 static large_idx_t local_elem_gid(const Mesh::Block &block, const ptrdiff_t e) {
     const ptrdiff_t n_owned = block.n_elements_owned();
     if (e < n_owned) {
@@ -481,7 +463,6 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
     const enum ElemType src = mesh->element_type(0);
     const bool          is_tet   = (src == TET4);
     const bool          is_tri   = (src == TRI3 || src == TRISHELL3);
-    const bool          is_quad  = (src == QUAD4 || src == QUADSHELL4);
     const bool          is_tet15 = (dst == TET15);
     const bool          is_quad9 = (dst == QUAD9 || dst == QUADSHELL9);
     const bool          ok =
@@ -507,7 +488,9 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
     auto               coarse_p       = mesh->points()->data();
     const ptrdiff_t    n_blocks       = (ptrdiff_t)mesh->n_blocks();
     const int          n_macro        = is_tet ? 4 : (is_tri ? 3 : 4);
-    const int          n_pairs        = n_macro * (n_macro - 1) / 2;
+    // A quadrilateral's diagonals are no edges.
+    const int          n_edges        = is_tet ? 6 : (is_tri ? 3 : 4);
+    const int (*const edges)[2]       = is_tet ? tet4_refine_edges : (is_tri ? tri3_refine_edges : quad4_promote_edges);
     const int          n_faces_pe     = is_tet15 ? 4 : 0;
     const bool         has_extra      = is_quad9 || is_tet15;
     const int          dst_nxe        = elem_num_nodes(dst);
@@ -525,7 +508,7 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
     for (ptrdiff_t b = 0; b < n_blocks; ++b) {
         const ptrdiff_t n_e = mesh->block((size_t)b)->n_elements();
         n_e_tot += n_e;
-        n_edge_inc += n_e * (ptrdiff_t)n_pairs;
+        n_edge_inc += n_e * (ptrdiff_t)n_edges;
     }
     const ptrdiff_t n_face_inc  = n_e_tot * (ptrdiff_t)n_faces_pe;
     const ptrdiff_t n_extra_inc = has_extra ? n_e_tot : 0;
@@ -558,25 +541,23 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
                     c_ua[lc[d]] = 1;
                 }
             }
-            for (int i = 0; i < n_macro; ++i) {
-                for (int j = i + 1; j < n_macro; ++j) {
-                    int a  = i;
-                    int b2 = j;
-                    if (gc[a] > gc[b2]) {
-                        const int tmp = a;
-                        a             = b2;
-                        b2            = tmp;
-                    }
-                    edge_keys[ie * 4 + 0] = gc[a];
-                    edge_keys[ie * 4 + 1] = gc[b2];
-                    edge_keys[ie * 4 + 2] = k_key_pad;
-                    edge_keys[ie * 4 + 3] = k_key_pad;
-                    edge_aux[ie]          = ownership_claim(from_owned, coarse_owner[lc[a]] == rank || coarse_owner[lc[b2]] == rank, rank, size);
-                    edge_loc[ie]          = lc[a];
-                    edge_a[ie]            = lc[a];
-                    edge_b[ie]            = lc[b2];
-                    ie++;
+            for (int ed = 0; ed < n_edges; ++ed) {
+                int a  = edges[ed][0];
+                int b2 = edges[ed][1];
+                if (gc[a] > gc[b2]) {
+                    const int tmp = a;
+                    a             = b2;
+                    b2            = tmp;
                 }
+                edge_keys[ie * 4 + 0] = gc[a];
+                edge_keys[ie * 4 + 1] = gc[b2];
+                edge_keys[ie * 4 + 2] = k_key_pad;
+                edge_keys[ie * 4 + 3] = k_key_pad;
+                edge_aux[ie]          = ownership_claim(from_owned, coarse_owner[lc[a]] == rank || coarse_owner[lc[b2]] == rank, rank, size);
+                edge_loc[ie]          = lc[a];
+                edge_a[ie]            = lc[a];
+                edge_b[ie]            = lc[b2];
+                ie++;
             }
         }
     }
@@ -617,7 +598,7 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
         const ptrdiff_t n_owned = block->n_elements_owned();
         for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
             const int from_owned = e < n_owned ? 1 : 0;
-            for (int p = 0; p < n_pairs; ++p) {
+            for (int ed = 0; ed < n_edges; ++ed) {
                 const ptrdiff_t u = edge_inc_to_uniq[ie];
                 uniq_a[u]         = edge_a[ie];
                 uniq_b[u]         = edge_b[ie];
@@ -960,7 +941,6 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
     ie              = 0;
     ptrdiff_t iff   = 0;
     ptrdiff_t ix    = 0;
-    const int n_conn_edges = is_quad ? 4 : (is_tet ? 6 : 3);
     for (ptrdiff_t b = 0; b < n_blocks; ++b) {
         auto            srcb = mesh->block((size_t)b);
         const ptrdiff_t n_e  = srcb->n_elements();
@@ -971,15 +951,8 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
             for (int d = 0; d < n_macro; ++d) {
                 o[d][e] = corner_ss[soa[d][e]];
             }
-            const ptrdiff_t ie0 = ie;
-            ie += n_pairs;
-            for (int ed = 0; ed < n_conn_edges; ++ed) {
-                const int d1 = is_tet ? tet4_refine_edges[ed][0]
-                                      : (is_quad ? quad4_promote_edges[ed][0] : tri3_refine_edges[ed][0]);
-                const int d2 = is_tet ? tet4_refine_edges[ed][1]
-                                      : (is_quad ? quad4_promote_edges[ed][1] : tri3_refine_edges[ed][1]);
-                const int k  = unordered_pair_slot(d1, d2, n_macro);
-                o[n_macro + ed][e] = edge_ss[edge_inc_to_uniq[ie0 + k]];
+            for (int ed = 0; ed < n_edges; ++ed) {
+                o[n_macro + ed][e] = edge_ss[edge_inc_to_uniq[ie++]];
             }
             if (is_quad9) {
                 o[8][e] = extra_ss[extra_inc_to_uniq[ix++]];
