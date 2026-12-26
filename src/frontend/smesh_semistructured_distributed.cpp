@@ -8,6 +8,7 @@
 #include "smesh_sshex8_mesh.hpp"
 #include "smesh_ssquad4.hpp"
 #include "smesh_ssquad4_mesh.hpp"
+#include "smesh_ssmixed_graph.hpp"
 #include "smesh_sspyramid.hpp"
 #include "smesh_sspyramid_mesh.hpp"
 #include "smesh_sstet4.hpp"
@@ -144,55 +145,6 @@ static void fill_hier_node_gids(const ptrdiff_t          n_uniq,
                 g += (large_idx_t)n_edges * (large_idx_t)n_edge_t[k] +
                      (large_idx_t)n_faces * (large_idx_t)n_face_t[k] + entity_gid[u] * (large_idx_t)n_vol_t[k] +
                      (large_idx_t)tr;
-            }
-            out[u * (ptrdiff_t)n_per + t] = g;
-        }
-    }
-}
-
-/// kind: 0 edge, 1 HEX face, 2 TET face, 3 HEX vol, 4 TET vol
-static void fill_hier_mixed_node_gids(const ptrdiff_t          n_uniq,
-                                      const int                n_per,
-                                      const int                kind,
-                                      const large_idx_t *const entity_gid,
-                                      const int         *const slot_layer,
-                                      const int         *const slot_rank,
-                                      const int         *const n_edge_t,
-                                      const int         *const n_hex_face_t,
-                                      const int         *const n_tet_face_t,
-                                      const int         *const n_hex_vol_t,
-                                      const int         *const n_tet_vol_t,
-                                      const large_idx_t *const layer_base,
-                                      const ptrdiff_t          n_edges,
-                                      const ptrdiff_t          n_hex_faces,
-                                      const ptrdiff_t          n_tet_faces,
-                                      const ptrdiff_t          n_hex_elem,
-                                      large_idx_t             *const out) {
-    for (ptrdiff_t u = 0; u < n_uniq; ++u) {
-        for (int t = 0; t < n_per; ++t) {
-            const int   k  = slot_layer[t];
-            const int   tr = slot_rank[t];
-            large_idx_t g  = layer_base[k];
-            if (kind == 0) {
-                g += entity_gid[u] * (large_idx_t)n_edge_t[k] + (large_idx_t)tr;
-            } else if (kind == 1) {
-                g += (large_idx_t)n_edges * (large_idx_t)n_edge_t[k] +
-                     entity_gid[u] * (large_idx_t)n_hex_face_t[k] + (large_idx_t)tr;
-            } else if (kind == 2) {
-                g += (large_idx_t)n_edges * (large_idx_t)n_edge_t[k] +
-                     (large_idx_t)n_hex_faces * (large_idx_t)n_hex_face_t[k] +
-                     entity_gid[u] * (large_idx_t)n_tet_face_t[k] + (large_idx_t)tr;
-            } else if (kind == 3) {
-                g += (large_idx_t)n_edges * (large_idx_t)n_edge_t[k] +
-                     (large_idx_t)n_hex_faces * (large_idx_t)n_hex_face_t[k] +
-                     (large_idx_t)n_tet_faces * (large_idx_t)n_tet_face_t[k] +
-                     entity_gid[u] * (large_idx_t)n_hex_vol_t[k] + (large_idx_t)tr;
-            } else {
-                g += (large_idx_t)n_edges * (large_idx_t)n_edge_t[k] +
-                     (large_idx_t)n_hex_faces * (large_idx_t)n_hex_face_t[k] +
-                     (large_idx_t)n_tet_faces * (large_idx_t)n_tet_face_t[k] +
-                     (large_idx_t)n_hex_elem * (large_idx_t)n_hex_vol_t[k] +
-                     entity_gid[u] * (large_idx_t)n_tet_vol_t[k] + (large_idx_t)tr;
             }
             out[u * (ptrdiff_t)n_per + t] = g;
         }
@@ -670,7 +622,6 @@ static void fill_hier_hexdom_node_gids(const ptrdiff_t          n_uniq,
 
 }  // namespace
 
-#include "smesh_semistructured_distributed_hex_tet.inc.hpp"
 #include "smesh_semistructured_distributed_quad.inc.hpp"
 #include "smesh_semistructured_distributed_wedge_pyramid.inc.hpp"
 #include "smesh_semistructured_distributed_hex_dominant.inc.hpp"
@@ -705,17 +656,6 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
             other_family = f;
         }
     }
-    if (has_hex && has_tet && !has_wedge && !has_pyramid) {
-        if (has_other || has_quad) {
-            fprintf(stderr, "to_semistructured: mixed-family semistructured conversion is not implemented\n");
-            return nullptr;
-        }
-        if (use_GLL) {
-            fprintf(stderr, "to_semistructured: GLL nodes are not implemented for mixed HEX+TET SS\n");
-            return nullptr;
-        }
-        return to_semistructured_distributed_hex_tet(level, mesh, hierarchical_ordering);
-    }
     if (has_quad && (has_hex || has_tet || has_wedge || has_pyramid || has_other)) {
         fprintf(stderr, "to_semistructured: mixed-family semistructured conversion is not implemented\n");
         return nullptr;
@@ -724,7 +664,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
         fprintf(stderr, "to_semistructured: mixed-family semistructured conversion is not implemented\n");
         return nullptr;
     }
-    if ((has_wedge || has_pyramid) && (has_hex || has_tet || (has_wedge && has_pyramid))) {
+    if (has_hex + has_tet + has_wedge + has_pyramid > 1) {
         if (use_GLL) {
             fprintf(stderr, "to_semistructured: GLL nodes are not implemented for mixed HEX-dominant SS\n");
             return nullptr;

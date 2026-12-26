@@ -485,126 +485,6 @@ namespace smesh {
             }
         }
 
-        if (has_hex && has_tet) {
-            if (has_other || has_quad) {
-                fprintf(stderr,
-                        "to_semistructured: mixed-family semistructured conversion is not implemented\n");
-                return nullptr;
-            }
-            if (has_wedge || has_pyramid) {
-                // HEX-dominant mixed is handled below; do not use the HEX+TET-only kernel.
-            } else {
-            if (use_GLL) {
-                fprintf(stderr, "to_semistructured: GLL nodes are not implemented for mixed HEX+TET SS\n");
-                return nullptr;
-            }
-            if (level < 1) {
-                fprintf(stderr, "to_semistructured: mixed HEX+TET SS requires level >= 1\n");
-                return nullptr;
-            }
-
-            const ptrdiff_t n_blocks = static_cast<ptrdiff_t>(mesh->n_blocks());
-            std::vector<enum ElemType>                block_types(static_cast<size_t>(n_blocks));
-            std::vector<ptrdiff_t>                    n_e(static_cast<size_t>(n_blocks));
-            std::vector<const idx_t *const *>         coarse_soa(static_cast<size_t>(n_blocks));
-            std::vector<idx_t **>                     ss_soa(static_cast<size_t>(n_blocks));
-            std::vector<std::shared_ptr<Mesh::Block>> ss_blocks(static_cast<size_t>(n_blocks));
-            std::vector<const element_idx_t *>        hft(static_cast<size_t>(n_blocks));
-            std::vector<const block_idx_t *>          hnbb(static_cast<size_t>(n_blocks));
-            std::vector<SharedBuffer<element_idx_t>>  hft_keep(static_cast<size_t>(n_blocks));
-            std::vector<SharedBuffer<block_idx_t>>    hnbb_keep(static_cast<size_t>(n_blocks));
-
-            for (ptrdiff_t b = 0; b < n_blocks; ++b) {
-                auto                block  = mesh->block(static_cast<size_t>(b));
-                const enum ElemType family = ss_source_family(block->element_type());
-                const size_t        bi     = static_cast<size_t>(b);
-                block_types[bi]            = family;
-                n_e[bi]                    = block->n_elements();
-                coarse_soa[bi]             = block->elements()->data();
-
-                int nxe = 0;
-                if (family == HEX8) {
-                    if (block->n_nodes_per_element() != 8) {
-                        fprintf(stderr,
-                                "to_semistructured: HEX family block '%s' does not have 8 nodes per element\n",
-                                block->name().c_str());
-                        return nullptr;
-                    }
-                    nxe = sshex8_nxe(level);
-                } else {
-                    if (block->n_nodes_per_element() != 4) {
-                        fprintf(stderr,
-                                "to_semistructured: TET family block '%s' does not have 4 nodes per element\n",
-                                block->name().c_str());
-                        return nullptr;
-                    }
-                    nxe = sstet4_nxe(level);
-                }
-
-                auto ss_elems = create_host_buffer<idx_t>(nxe, static_cast<size_t>(n_e[bi]));
-                ss_soa[bi]    = ss_elems->data();
-
-                auto ss_block = std::make_shared<Mesh::Block>();
-                ss_block->set_name(block->name());
-                ss_block->set_element_type(semistructured_type(family, level));
-                ss_block->inherit_geom_map(block->geom_map());
-                ss_block->set_elements(ss_elems);
-                ss_blocks[bi] = ss_block;
-
-                hft_keep[bi]  = mesh->half_face_table(static_cast<block_idx_t>(b));
-                hnbb_keep[bi] = mesh->half_face_neighbor_block(static_cast<block_idx_t>(b));
-                hft[bi]       = hft_keep[bi]->data();
-                hnbb[bi]      = hnbb_keep[bi]->data();
-            }
-
-            ptrdiff_t n_unique_nodes{-1};
-            ptrdiff_t interior_start{-1};
-            ssmixed_hex_tet_generate_elements_blocks(level,
-                                                     n_blocks,
-                                                     block_types.data(),
-                                                     n_e.data(),
-                                                     mesh->n_nodes(),
-                                                     coarse_soa.data(),
-                                                     ss_soa.data(),
-                                                     hft.data(),
-                                                     hnbb.data(),
-                                                     &n_unique_nodes,
-                                                     &interior_start);
-
-            if (hiearchical_ordering) {
-                const int        nlevels = sshex8_hierarchical_n_levels(level);
-                std::vector<int> levels(static_cast<size_t>(nlevels));
-                sshex8_hierarchical_mesh_levels(level, nlevels, levels.data());
-                auto node_mapping = create_host_buffer<idx_t>(n_unique_nodes);
-                ssmixed_hex_tet_hierarchical_renumbering_blocks(level,
-                                                                nlevels,
-                                                                levels.data(),
-                                                                n_blocks,
-                                                                block_types.data(),
-                                                                n_e.data(),
-                                                                n_unique_nodes,
-                                                                ss_soa.data(),
-                                                                node_mapping->data(),
-                                                                true);
-            }
-
-            auto p       = smesh::create_host_buffer<geom_t>(mesh->spatial_dimension(), n_unique_nodes);
-            auto macro_p = mesh->points()->data();
-            for (ptrdiff_t b = 0; b < n_blocks; ++b) {
-                if (block_types[static_cast<size_t>(b)] == HEX8) {
-                    sshex8_fill_points(level, n_e[static_cast<size_t>(b)], ss_soa[static_cast<size_t>(b)], macro_p, p->data());
-                }
-            }
-            for (ptrdiff_t b = 0; b < n_blocks; ++b) {
-                if (block_types[static_cast<size_t>(b)] == TET4) {
-                    sstet4_fill_points(level, n_e[static_cast<size_t>(b)], ss_soa[static_cast<size_t>(b)], macro_p, p->data());
-                }
-            }
-
-            return std::make_shared<Mesh>(mesh->comm(), ss_blocks, p);
-            }
-        }
-
         if (has_quad && (has_hex || has_tet || has_wedge || has_pyramid || has_other)) {
             fprintf(stderr, "to_semistructured: mixed-family semistructured conversion is not implemented\n");
             return nullptr;
@@ -694,7 +574,7 @@ namespace smesh {
             return nullptr;
         }
 
-        if ((has_wedge || has_pyramid) && (has_hex || has_tet || (has_wedge && has_pyramid))) {
+        if (has_hex + has_tet + has_wedge + has_pyramid > 1) {
             if (use_GLL) {
                 fprintf(stderr, "to_semistructured: GLL nodes are not implemented for mixed HEX-dominant SS\n");
                 return nullptr;
@@ -760,6 +640,11 @@ namespace smesh {
             }
             ptrdiff_t n_unique_nodes{-1};
             ptrdiff_t interior_start{-1};
+            CutQuads  cut;
+            if (ssmixed_hex_dominant_cut_quads(
+                        n_blocks, block_types.data(), n_e.data(), coarse_soa.data(), hft.data(), cut) != SMESH_SUCCESS) {
+                return nullptr;
+            }
             ssmixed_hex_dominant_generate_elements_blocks(level,
                                                           n_blocks,
                                                           block_types.data(),
@@ -769,6 +654,7 @@ namespace smesh {
                                                           ss_soa.data(),
                                                           hft.data(),
                                                           hnbb.data(),
+                                                          cut,
                                                           &n_unique_nodes,
                                                           &interior_start);
             if (hiearchical_ordering) {
@@ -801,6 +687,8 @@ namespace smesh {
                     sspyramid_fill_points(level, n_e[static_cast<size_t>(b)], ss_soa[static_cast<size_t>(b)], macro_p, p->data());
                 }
             }
+            ssmixed_hex_dominant_cut_points(
+                    level, n_blocks, block_types.data(), n_e.data(), ss_soa.data(), cut, macro_p, p->data());
             return std::make_shared<Mesh>(mesh->comm(), ss_blocks, p);
         }
 

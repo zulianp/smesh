@@ -72,9 +72,6 @@ public:
   friend std::shared_ptr<Mesh> to_semistructured_distributed(
       const int level, const std::shared_ptr<Mesh> &mesh, const bool use_GLL,
       const bool hierarchical_ordering);
-  friend std::shared_ptr<Mesh> to_semistructured_distributed_hex_tet(
-      const int level, const std::shared_ptr<Mesh> &mesh,
-      const bool hierarchical_ordering);
   friend std::shared_ptr<Mesh> to_semistructured_distributed_quad(
       const int level, const std::shared_ptr<Mesh> &mesh,
       const bool hierarchical_ordering);
@@ -638,9 +635,6 @@ private:
                     const bool hiearchical_ordering, const bool use_GLL);
   friend std::shared_ptr<Mesh> to_semistructured_distributed(
       const int level, const std::shared_ptr<Mesh> &mesh, const bool use_GLL,
-      const bool hierarchical_ordering);
-  friend std::shared_ptr<Mesh> to_semistructured_distributed_hex_tet(
-      const int level, const std::shared_ptr<Mesh> &mesh,
       const bool hierarchical_ordering);
   friend std::shared_ptr<Mesh> to_semistructured_distributed_quad(
       const int level, const std::shared_ptr<Mesh> &mesh,

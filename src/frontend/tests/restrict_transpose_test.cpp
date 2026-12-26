@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "smesh_family_interface.hpp"
 #include "smesh_mesh.hpp"
 #include "smesh_restrict.hpp"
 #include "smesh_semistructured.hpp"
@@ -18,9 +19,11 @@
 using namespace smesh;
 
 namespace {
-    int prolongate(const Mesh &coarse, const Mesh &fine, const real_t *const from, real_t *const to) {
+    int prolongate(const Mesh &coarse, const Mesh &fine, const FamilyInterface *const interface, const real_t *const from, real_t *const to) {
         const int from_level = semistructured_level(coarse), to_level = semistructured_level(fine);
         int       err = SMESH_SUCCESS;
+
+        std::vector<real_t> sums(interface ? static_cast<size_t>(interface->n_nodes()) : 0);
         for (size_t b = 0; b < fine.n_blocks(); ++b) {
             auto            c  = coarse.block(b);
             auto            f  = fine.block(b);
@@ -30,6 +33,14 @@ namespace {
             } else {
                 err |= sstet4_prolongate(ne, from_level, 1, c->elements()->data(), to_level, 1, f->elements()->data(), 1, from, to);
             }
+            if (interface) {
+#pragma omp parallel
+                interface->team_add(b, 1, to, sums.data());
+            }
+        }
+        if (interface) {
+#pragma omp parallel
+            interface->team_mean(1, sums.data(), to);
         }
         return err;
     }
@@ -39,6 +50,7 @@ namespace {
         auto            coarse = derefine(fine, coarse_level);
         const ptrdiff_t nf = fine->n_nodes(), nc = coarse->n_nodes();
         auto            restriction = Restrict<real_t>::create(fine, coarse, EXECUTION_SPACE_HOST, 1);
+        const auto      interface   = FamilyInterface::create(fine);
 
         std::vector<real_t> x(static_cast<size_t>(nc)), y(static_cast<size_t>(nf));
         std::vector<real_t> w(static_cast<size_t>(nf)), z(static_cast<size_t>(nc));
@@ -47,7 +59,7 @@ namespace {
             std::fill(x.begin(), x.end(), 0);
             std::fill(y.begin(), y.end(), 0);
             x[static_cast<size_t>(j)] = 1;
-            SMESH_TEST_EQ(prolongate(*coarse, *fine, x.data(), y.data()), SMESH_SUCCESS);
+            SMESH_TEST_EQ(prolongate(*coarse, *fine, interface.get(), x.data(), y.data()), SMESH_SUCCESS);
             for (ptrdiff_t i = 0; i < nf; ++i) p[static_cast<size_t>(i * nc + j)] = y[static_cast<size_t>(i)];
         }
         for (ptrdiff_t i = 0; i < nf; ++i) {
