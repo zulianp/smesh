@@ -668,26 +668,24 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         }
     }
 
-    ptrdiff_t n_bkt[4] = {0, 0, 0, 0};
+    LocalNodeOrder order(rank, size);
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) continue;
         const int sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        n_bkt[node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i])]++;
+        order.count(coarse_owner[i], sh, c_uo[i]);
     }
-    if (nxedge > 0) count_entity_nodes(n_edge_uniq, nxedge, edge_owner, edge_shared, edge_uo, edge_ua, rank, n_bkt);
-    if (nxf_tri > 0) count_entity_nodes(n_tri_uniq, nxf_tri, tri_owner, tri_shared, tri_uo, tri_ua, rank, n_bkt);
-    if (nxf_quad > 0) count_entity_nodes(n_quad_uniq, nxf_quad, quad_owner, quad_shared, quad_uo, quad_ua, rank, n_bkt);
+    if (nxedge > 0) count_entity_nodes(n_edge_uniq, nxedge, edge_owner, edge_shared, edge_uo, edge_ua, order);
+    if (nxf_tri > 0) count_entity_nodes(n_tri_uniq, nxf_tri, tri_owner, tri_shared, tri_uo, tri_ua, order);
+    if (nxf_quad > 0) count_entity_nodes(n_quad_uniq, nxf_quad, quad_owner, quad_shared, quad_uo, quad_ua, order);
     for (int s = 0; s < 4; ++s) {
-        if (nxvol[s] > 0) count_entity_nodes(n_e_fam[s], nxvol[s], vol_owner[s], vol_shared[s], vol_uo[s], vol_ua[s], rank, n_bkt);
+        if (nxvol[s] > 0) count_entity_nodes(n_e_fam[s], nxvol[s], vol_owner[s], vol_shared[s], vol_uo[s], vol_ua[s], order);
     }
-
-    ptrdiff_t off[5] = {0, 0, 0, 0, 0};
-    for (int k = 0; k < 4; ++k) off[k + 1] = off[k] + n_bkt[k];
-    const ptrdiff_t n_owned  = off[2];
-    const ptrdiff_t n_shared = n_bkt[1];
-    const ptrdiff_t n_ghosts = n_bkt[2];
-    const ptrdiff_t n_aura   = n_bkt[3];
-    const ptrdiff_t n_local  = off[4];
+    order.start();
+    const ptrdiff_t n_owned  = order.n_owned;
+    const ptrdiff_t n_shared = order.n_shared;
+    const ptrdiff_t n_ghosts = order.n_ghosts;
+    const ptrdiff_t n_aura   = order.n_aura;
+    const ptrdiff_t n_local  = order.n_local;
 
     auto         node_mapping = create_host_buffer<large_idx_t>((size_t)n_local);
     auto         node_owner   = create_host_buffer<int>((size_t)n_local);
@@ -708,12 +706,10 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         }
     }
 
-    ptrdiff_t cur[4] = {off[0], off[1], off[2], off[3]};
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) continue;
         const int sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        const int bk = node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i]);
-        const ptrdiff_t w = cur[bk]++;
+        const ptrdiff_t w = order.place(coarse_owner[i], sh, c_uo[i]);
         nmap[w] = coarse_nmap[i];
         nown[w] = coarse_owner[i];
         corner_ss[i] = (idx_t)w;
@@ -733,7 +729,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         } else {
             fill_flat_node_gids(n_edge_uniq, nxedge, edge_base, edge_gid, edge_node_gid);
         }
-        pack_entity_nodes(n_edge_uniq, nxedge, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, rank, cur, nmap, nown, edge_ss);
+        pack_entity_nodes(n_edge_uniq, nxedge, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, order, nmap, nown, edge_ss);
     }
     if (nxf_tri > 0) {
         if (hierarchical_ordering) {
@@ -743,7 +739,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         } else {
             fill_flat_node_gids(n_tri_uniq, nxf_tri, tri_base, tri_gid, tri_node_gid);
         }
-        pack_entity_nodes(n_tri_uniq, nxf_tri, tri_node_gid, tri_owner, tri_shared, tri_uo, tri_ua, rank, cur, nmap, nown, tri_ss);
+        pack_entity_nodes(n_tri_uniq, nxf_tri, tri_node_gid, tri_owner, tri_shared, tri_uo, tri_ua, order, nmap, nown, tri_ss);
     }
     if (nxf_quad > 0) {
         if (hierarchical_ordering) {
@@ -753,7 +749,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         } else {
             fill_flat_node_gids(n_quad_uniq, nxf_quad, quad_base, quad_gid, quad_node_gid);
         }
-        pack_entity_nodes(n_quad_uniq, nxf_quad, quad_node_gid, quad_owner, quad_shared, quad_uo, quad_ua, rank, cur, nmap, nown, quad_ss);
+        pack_entity_nodes(n_quad_uniq, nxf_quad, quad_node_gid, quad_owner, quad_shared, quad_uo, quad_ua, order, nmap, nown, quad_ss);
     }
     for (int s = 0; s < 4; ++s) {
         if (nxvol[s] <= 0) continue;
@@ -764,7 +760,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         } else {
             fill_flat_node_gids(n_e_fam[s], nxvol[s], vol_base[s], vol_gid[s], vol_node_gid[s]);
         }
-        pack_entity_nodes(n_e_fam[s], nxvol[s], vol_node_gid[s], vol_owner[s], vol_shared[s], vol_uo[s], vol_ua[s], rank, cur, nmap, nown, vol_ss[s]);
+        pack_entity_nodes(n_e_fam[s], nxvol[s], vol_node_gid[s], vol_owner[s], vol_shared[s], vol_uo[s], vol_ua[s], order, nmap, nown, vol_ss[s]);
     }
     SMESH_FREE(edge_node_gid);
     SMESH_FREE(tri_node_gid);
@@ -941,16 +937,16 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         idx_t **el = ss_blocks[(size_t)b]->elements()->data();
         const enum ElemType f = block_types[b];
         if (f == HEX8) sshex8_fill_points(level, n_e[b], el, macro_p, p);
+        else if (f == TET4) sstet4_fill_points(level, n_e[b], el, macro_p, p);
+        else if (f == WEDGE6) sswedge_fill_points(level, n_e[b], el, macro_p, p);
+        else sspyramid_fill_points(level, n_e[b], el, macro_p, p);
+    }
     {
         std::vector<idx_t **> ss_soa((size_t)n_blocks);
         for (ptrdiff_t b = 0; b < n_blocks; ++b) {
             ss_soa[(size_t)b] = ss_blocks[(size_t)b]->elements()->data();
         }
         ssmixed_hex_dominant_cut_points(level, n_blocks, block_types, n_e, ss_soa.data(), cut, macro_p, p);
-    }
-        else if (f == TET4) sstet4_fill_points(level, n_e[b], el, macro_p, p);
-        else if (f == WEDGE6) sswedge_fill_points(level, n_e[b], el, macro_p, p);
-        else sspyramid_fill_points(level, n_e[b], el, macro_p, p);
     }
 
     for (int d = 0; d < 3; ++d) {

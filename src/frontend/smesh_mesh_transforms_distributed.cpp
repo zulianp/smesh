@@ -289,26 +289,21 @@ static std::shared_ptr<Mesh> refine_edges_once(const std::shared_ptr<Mesh> &mesh
     SMESH_FREE(edge_a);
     SMESH_FREE(edge_b);
 
-    ptrdiff_t n_bkt[4] = {0, 0, 0, 0};
+    LocalNodeOrder order(rank, size);
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) {
             continue;
         }
         const int sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        n_bkt[node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i])]++;
+        order.count(coarse_owner[i], sh, c_uo[i]);
     }
-    count_entity_nodes(n_edge_uniq, 1, edge_owner, edge_shared, edge_uo, edge_ua, rank, n_bkt);
-
-    ptrdiff_t off[5];
-    off[0] = 0;
-    for (int k = 0; k < 4; ++k) {
-        off[k + 1] = off[k] + n_bkt[k];
-    }
-    const ptrdiff_t n_owned  = off[2];
-    const ptrdiff_t n_shared = n_bkt[1];
-    const ptrdiff_t n_ghosts = n_bkt[2];
-    const ptrdiff_t n_aura   = n_bkt[3];
-    const ptrdiff_t n_local  = off[4];
+    count_entity_nodes(n_edge_uniq, 1, edge_owner, edge_shared, edge_uo, edge_ua, order);
+    order.start();
+    const ptrdiff_t n_owned  = order.n_owned;
+    const ptrdiff_t n_shared = order.n_shared;
+    const ptrdiff_t n_ghosts = order.n_ghosts;
+    const ptrdiff_t n_aura   = order.n_aura;
+    const ptrdiff_t n_local  = order.n_local;
     if (n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max()) {
         // Ends the job: a rank returning alone would leave the others in the collectives below.
         SMESH_ERROR("refine: local node count exceeds idx_t\n");
@@ -323,14 +318,12 @@ static std::shared_ptr<Mesh> refine_edges_once(const std::shared_ptr<Mesh> &mesh
     idx_t       *corner_ss    = (idx_t *)SMESH_ALLOC((size_t)n_coarse_local * sizeof(idx_t));
     idx_t       *edge_ss      = (idx_t *)SMESH_ALLOC((size_t)std::max<ptrdiff_t>(n_edge_uniq, 1) * sizeof(idx_t));
 
-    ptrdiff_t cur[4] = {off[0], off[1], off[2], off[3]};
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) {
             continue;
         }
         const int       sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        const int       b  = node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i]);
-        const ptrdiff_t w  = cur[b]++;
+        const ptrdiff_t w  = order.place(coarse_owner[i], sh, c_uo[i]);
         nmap[w]            = coarse_nmap[i];
         nown[w]            = coarse_owner[i];
         corner_ss[i]       = (idx_t)w;
@@ -343,7 +336,7 @@ static std::shared_ptr<Mesh> refine_edges_once(const std::shared_ptr<Mesh> &mesh
     for (ptrdiff_t u = 0; u < n_edge_uniq; ++u) {
         edge_node_gid[u] = (large_idx_t)n_coarse_global + edge_gid[u];
     }
-    pack_entity_nodes(n_edge_uniq, 1, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, rank, cur, nmap, nown, edge_ss);
+    pack_entity_nodes(n_edge_uniq, 1, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, order, nmap, nown, edge_ss);
     for (ptrdiff_t u = 0; u < n_edge_uniq; ++u) {
         if (!edge_uo[u] && !edge_ua[u]) {
             continue;
@@ -850,32 +843,27 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
         SMESH_FREE(extra_c);
     }
 
-    ptrdiff_t n_bkt[4] = {0, 0, 0, 0};
+    LocalNodeOrder order(rank, size);
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) {
             continue;
         }
         const int sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        n_bkt[node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i])]++;
+        order.count(coarse_owner[i], sh, c_uo[i]);
     }
-    count_entity_nodes(n_edge_uniq, 1, edge_owner, edge_shared, edge_uo, edge_ua, rank, n_bkt);
+    count_entity_nodes(n_edge_uniq, 1, edge_owner, edge_shared, edge_uo, edge_ua, order);
     if (is_tet15) {
-        count_entity_nodes(n_face_uniq, 1, face_owner, face_shared, face_uo, face_ua, rank, n_bkt);
+        count_entity_nodes(n_face_uniq, 1, face_owner, face_shared, face_uo, face_ua, order);
     }
     if (has_extra) {
-        count_entity_nodes(n_extra_uniq, 1, extra_owner, extra_shared, extra_uo, extra_ua, rank, n_bkt);
+        count_entity_nodes(n_extra_uniq, 1, extra_owner, extra_shared, extra_uo, extra_ua, order);
     }
-
-    ptrdiff_t off[5];
-    off[0] = 0;
-    for (int k = 0; k < 4; ++k) {
-        off[k + 1] = off[k] + n_bkt[k];
-    }
-    const ptrdiff_t n_owned  = off[2];
-    const ptrdiff_t n_shared = n_bkt[1];
-    const ptrdiff_t n_ghosts = n_bkt[2];
-    const ptrdiff_t n_aura   = n_bkt[3];
-    const ptrdiff_t n_local  = off[4];
+    order.start();
+    const ptrdiff_t n_owned  = order.n_owned;
+    const ptrdiff_t n_shared = order.n_shared;
+    const ptrdiff_t n_ghosts = order.n_ghosts;
+    const ptrdiff_t n_aura   = order.n_aura;
+    const ptrdiff_t n_local  = order.n_local;
     if (n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max()) {
         // Ends the job: a rank returning alone would leave the others in the collectives below.
         SMESH_ERROR("promote: local node count exceeds idx_t\n");
@@ -894,14 +882,12 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
     idx_t       *extra_ss     = has_extra ? (idx_t *)SMESH_ALLOC((size_t)std::max<ptrdiff_t>(n_extra_uniq, 1) * sizeof(idx_t))
                                           : nullptr;
 
-    ptrdiff_t cur[4] = {off[0], off[1], off[2], off[3]};
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) {
             continue;
         }
         const int       sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        const int       bk = node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i]);
-        const ptrdiff_t w  = cur[bk]++;
+        const ptrdiff_t w  = order.place(coarse_owner[i], sh, c_uo[i]);
         nmap[w]            = coarse_nmap[i];
         nown[w]            = coarse_owner[i];
         corner_ss[i]       = (idx_t)w;
@@ -914,7 +900,7 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
     for (ptrdiff_t u = 0; u < n_edge_uniq; ++u) {
         edge_node_gid[u] = (large_idx_t)n_coarse_global + edge_gid[u];
     }
-    pack_entity_nodes(n_edge_uniq, 1, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, rank, cur, nmap, nown,
+    pack_entity_nodes(n_edge_uniq, 1, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, order, nmap, nown,
                       edge_ss);
     for (ptrdiff_t u = 0; u < n_edge_uniq; ++u) {
         if (!edge_uo[u] && !edge_ua[u]) {
@@ -932,7 +918,7 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
         for (ptrdiff_t u = 0; u < n_face_uniq; ++u) {
             face_node_gid[u] = (large_idx_t)n_coarse_global + (large_idx_t)n_edges_global + face_gid[u];
         }
-        pack_entity_nodes(n_face_uniq, 1, face_node_gid, face_owner, face_shared, face_uo, face_ua, rank, cur, nmap, nown,
+        pack_entity_nodes(n_face_uniq, 1, face_node_gid, face_owner, face_shared, face_uo, face_ua, order, nmap, nown,
                           face_ss);
         for (ptrdiff_t u = 0; u < n_face_uniq; ++u) {
             if (!face_uo[u] && !face_ua[u]) {
@@ -952,7 +938,7 @@ static std::shared_ptr<Mesh> promote_distributed(const std::shared_ptr<Mesh> &me
             extra_node_gid[u] = (large_idx_t)n_coarse_global + (large_idx_t)n_edges_global +
                                 (large_idx_t)n_faces_global + extra_gid[u];
         }
-        pack_entity_nodes(n_extra_uniq, 1, extra_node_gid, extra_owner, extra_shared, extra_uo, extra_ua, rank, cur, nmap,
+        pack_entity_nodes(n_extra_uniq, 1, extra_node_gid, extra_owner, extra_shared, extra_uo, extra_ua, order, nmap,
                           nown, extra_ss);
         for (ptrdiff_t u = 0; u < n_extra_uniq; ++u) {
             if (!extra_uo[u] && !extra_ua[u]) {
@@ -1390,18 +1376,13 @@ std::shared_ptr<Mesh> MeshTransformsDistributed::extrude(const std::shared_ptr<M
         sh[i] = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
     }
 
-    ptrdiff_t n_bkt[4] = {0, 0, 0, 0};
-    count_entity_nodes(n_coarse_local, n_per, coarse_owner, sh, uo, ua, rank, n_bkt);
-    ptrdiff_t off[5];
-    off[0] = 0;
-    for (int k = 0; k < 4; ++k) {
-        off[k + 1] = off[k] + n_bkt[k];
-    }
-    const ptrdiff_t n_owned  = off[2];
-    const ptrdiff_t n_shared = n_bkt[1];
-    const ptrdiff_t n_ghosts = n_bkt[2];
-    const ptrdiff_t n_aura   = n_bkt[3];
-    const ptrdiff_t n_local  = off[4];
+    LocalNodeOrder order(rank, comm->size());
+    count_entity_nodes(n_coarse_local, n_per, coarse_owner, sh, uo, ua, order);    order.start();
+    const ptrdiff_t n_owned  = order.n_owned;
+    const ptrdiff_t n_shared = order.n_shared;
+    const ptrdiff_t n_ghosts = order.n_ghosts;
+    const ptrdiff_t n_aura   = order.n_aura;
+    const ptrdiff_t n_local  = order.n_local;
 
     auto         node_mapping = create_host_buffer<large_idx_t>((size_t)n_local);
     auto         node_owner   = create_host_buffer<int>((size_t)n_local);
@@ -1417,8 +1398,7 @@ std::shared_ptr<Mesh> MeshTransformsDistributed::extrude(const std::shared_ptr<M
                     (large_idx_t)l * (large_idx_t)n_coarse_global + coarse_nmap[i];
         }
     }
-    ptrdiff_t cur[4] = {off[0], off[1], off[2], off[3]};
-    pack_entity_nodes(n_coarse_local, n_per, layer_gid, coarse_owner, sh, uo, ua, rank, cur, nmap, nown, ss_local);
+    pack_entity_nodes(n_coarse_local, n_per, layer_gid, coarse_owner, sh, uo, ua, order, nmap, nown, ss_local);
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         for (int l = 0; l < n_per; ++l) {
             const idx_t w = ss_local[i * (ptrdiff_t)n_per + l];
@@ -1670,18 +1650,13 @@ MeshTransformsDistributed::derefine(const std::shared_ptr<Mesh>              &me
         }
     }
 
-    ptrdiff_t n_bkt[4] = {0, 0, 0, 0};
-    count_entity_nodes(n_fine_local, 1, fine_owner, sh, uo, ua, rank, n_bkt);
-    ptrdiff_t off[5];
-    off[0] = 0;
-    for (int k = 0; k < 4; ++k) {
-        off[k + 1] = off[k] + n_bkt[k];
-    }
-    const ptrdiff_t n_owned  = off[2];
-    const ptrdiff_t n_shared = n_bkt[1];
-    const ptrdiff_t n_ghosts = n_bkt[2];
-    const ptrdiff_t n_aura   = n_bkt[3];
-    const ptrdiff_t n_local  = off[4];
+    LocalNodeOrder order(rank, mesh->comm()->size());
+    count_entity_nodes(n_fine_local, 1, fine_owner, sh, uo, ua, order);    order.start();
+    const ptrdiff_t n_owned  = order.n_owned;
+    const ptrdiff_t n_shared = order.n_shared;
+    const ptrdiff_t n_ghosts = order.n_ghosts;
+    const ptrdiff_t n_aura   = order.n_aura;
+    const ptrdiff_t n_local  = order.n_local;
 
     auto         node_mapping = create_host_buffer<large_idx_t>((size_t)n_local);
     auto         node_owner   = create_host_buffer<int>((size_t)n_local);
@@ -1690,8 +1665,7 @@ MeshTransformsDistributed::derefine(const std::shared_ptr<Mesh>              &me
     auto         points       = create_host_buffer<geom_t>((size_t)sdim, (size_t)n_local);
     auto         p            = points->data();
     idx_t       *new_local    = (idx_t *)SMESH_ALLOC((size_t)n_fine_local * sizeof(idx_t));
-    ptrdiff_t    cur[4]       = {off[0], off[1], off[2], off[3]};
-    pack_entity_nodes(n_fine_local, 1, fine_nmap, fine_owner, sh, uo, ua, rank, cur, nmap, nown, new_local);
+    pack_entity_nodes(n_fine_local, 1, fine_nmap, fine_owner, sh, uo, ua, order, nmap, nown, new_local);
     for (ptrdiff_t i = 0; i < n_fine_local; ++i) {
         if (!uo[i] && !ua[i]) {
             continue;
@@ -2035,25 +2009,19 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
     face_corners = nullptr;
     cell_corners = nullptr;
 
-    ptrdiff_t n_bkt[4];
-    n_bkt[0] = n_coarse_ons;
-    n_bkt[1] = n_coarse_owned - n_coarse_ons;
-    n_bkt[2] = n_coarse_ghosts;
-    n_bkt[3] = n_coarse_local - n_coarse_owned - n_coarse_ghosts;
-    count_entity_nodes(n_face_uniq, 1, face_owner, face_shared, face_uo, face_ua, rank, n_bkt);
-    count_entity_nodes(n_cell_uniq, 1, cell_owner, cell_shared, cell_uo, cell_ua, rank, n_bkt);
-
-    ptrdiff_t off[5];
-    off[0] = 0;
-    for (int k = 0; k < 4; ++k) {
-        off[k + 1] = off[k] + n_bkt[k];
+    LocalNodeOrder order(rank, size);
+    for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
+        order.count(coarse_owner[i], i >= n_coarse_ons, i < n_coarse_owned + n_coarse_ghosts);
     }
-    const ptrdiff_t n_owned  = off[2];
-    const ptrdiff_t n_shared = n_bkt[1];
-    const ptrdiff_t n_ghosts = n_bkt[2];
-    const ptrdiff_t n_aura   = n_bkt[3];
-    const ptrdiff_t n_local  = off[4];
-    int             overflow = n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max() || n_bkt[3] < 0;
+    count_entity_nodes(n_face_uniq, 1, face_owner, face_shared, face_uo, face_ua, order);
+    count_entity_nodes(n_cell_uniq, 1, cell_owner, cell_shared, cell_uo, cell_ua, order);
+    order.start();
+    const ptrdiff_t n_owned  = order.n_owned;
+    const ptrdiff_t n_shared = order.n_shared;
+    const ptrdiff_t n_ghosts = order.n_ghosts;
+    const ptrdiff_t n_aura   = order.n_aura;
+    const ptrdiff_t n_local  = order.n_local;
+    int             overflow = n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max();
     int             overflow_any = 0;
     if (MPI_Allreduce(&overflow, &overflow_any, 1, MPI_INT, MPI_MAX, comm->get()) != MPI_SUCCESS ||
         overflow_any) {
@@ -2085,10 +2053,8 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
     idx_t       *face_ss      = (idx_t *)SMESH_CALLOC((size_t)std::max<ptrdiff_t>(n_face_uniq, 1), sizeof(idx_t));
     idx_t       *cell_ss      = (idx_t *)SMESH_CALLOC((size_t)std::max<ptrdiff_t>(n_cell_uniq, 1), sizeof(idx_t));
 
-    ptrdiff_t cur[4] = {off[0], off[1], off[2], off[3]};
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
-        const int b = (i < n_coarse_ons) ? 0 : (i < n_coarse_owned) ? 1 : (i < n_coarse_owned + n_coarse_ghosts) ? 2 : 3;
-        const ptrdiff_t w = cur[b]++;
+        const ptrdiff_t w = order.place(coarse_owner[i], i >= n_coarse_ons, i < n_coarse_owned + n_coarse_ghosts);
         nmap[w]           = coarse_nmap[i];
         nown[w]           = coarse_owner[i];
         corner_ss[i]      = (idx_t)w;
@@ -2103,7 +2069,7 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
     for (ptrdiff_t u = 0; u < n_face_uniq; ++u) {
         face_node_gid[u] = (large_idx_t)n_coarse_global + face_gid[u];
     }
-    pack_entity_nodes(n_face_uniq, 1, face_node_gid, face_owner, face_shared, face_uo, face_ua, rank, cur, nmap, nown, face_ss);
+    pack_entity_nodes(n_face_uniq, 1, face_node_gid, face_owner, face_shared, face_uo, face_ua, order, nmap, nown, face_ss);
     for (ptrdiff_t u = 0; u < n_face_uniq; ++u) {
         if (!face_uo[u] && !face_ua[u]) {
             continue;
@@ -2122,7 +2088,7 @@ MeshTransformsDistributed::convert_hex8_to_quality_tet4(const std::shared_ptr<Me
     for (ptrdiff_t u = 0; u < n_cell_uniq; ++u) {
         cell_node_gid[u] = (large_idx_t)n_coarse_global + (large_idx_t)n_faces_global + cell_gid[u];
     }
-    pack_entity_nodes(n_cell_uniq, 1, cell_node_gid, cell_owner, cell_shared, cell_uo, cell_ua, rank, cur, nmap, nown, cell_ss);
+    pack_entity_nodes(n_cell_uniq, 1, cell_node_gid, cell_owner, cell_shared, cell_uo, cell_ua, order, nmap, nown, cell_ss);
     for (ptrdiff_t u = 0; u < n_cell_uniq; ++u) {
         if (!cell_uo[u] && !cell_ua[u]) {
             continue;

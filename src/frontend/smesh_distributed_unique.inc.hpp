@@ -35,13 +35,47 @@ static ptrdiff_t id_space_size(const ptrdiff_t n, const int comm_size) {
     return n >= comm_size ? n : (ptrdiff_t)comm_size;
 }
 
-static int node_bucket(const int rank, const int owner, const int shared, const int used_owned, const int used_aura) {
-    SMESH_UNUSED(used_aura);
-    if (owner == rank) {
-        return shared ? 1 : 0;
+/// The order of a rank's nodes: its own, its own that others share, ghosts, aura. Ghosts and aura are
+/// grouped by owner: exchange_create_ghosts takes the ghosts of one owner as one range.
+/// Count every node, call start, then place them in any order that keeps an entity's nodes together.
+class LocalNodeOrder {
+public:
+    LocalNodeOrder(const int rank, const int comm_size)
+        : rank_(rank), size_(comm_size), at_((ptrdiff_t *)SMESH_CALLOC(2 + 2 * (size_t)comm_size, sizeof(ptrdiff_t))) {}
+    ~LocalNodeOrder() { SMESH_FREE(at_); }
+    LocalNodeOrder(const LocalNodeOrder &)            = delete;
+    LocalNodeOrder &operator=(const LocalNodeOrder &) = delete;
+
+    /// used_owned: one of the rank's own elements has the node.
+    void count(const int owner, const int shared, const int used_owned, const ptrdiff_t n = 1) {
+        at_[slot(owner, shared, used_owned)] += n;
     }
-    return used_owned ? 2 : 3;
-}
+
+    /// The counts become the first position of each group.
+    void start() {
+        ptrdiff_t n = 0;
+        for (int k = 0; k < 2 + 2 * size_; ++k) {
+            const ptrdiff_t n_k = at_[k];
+            (k == 0 ? n_owned : k == 1 ? n_shared : k < 2 + size_ ? n_ghosts : n_aura) += n_k;
+            at_[k] = n;
+            n += n_k;
+        }
+        n_owned += n_shared;
+        n_local = n;
+    }
+
+    ptrdiff_t place(const int owner, const int shared, const int used_owned) { return at_[slot(owner, shared, used_owned)]++; }
+
+    ptrdiff_t n_owned{0}, n_shared{0}, n_ghosts{0}, n_aura{0}, n_local{0};
+
+private:
+    int slot(const int owner, const int shared, const int used_owned) const {
+        return owner == rank_ ? (shared ? 1 : 0) : 2 + (used_owned ? 0 : size_) + owner;
+    }
+
+    int        rank_, size_;
+    ptrdiff_t *at_;
+};
 
 /// Send tuples to rank_owner(n_space, key[0]). Unique per CRS row (short linear scan).
 /// aux: ownership_claim, once per rank and key.
@@ -532,13 +566,12 @@ static void count_entity_nodes(const ptrdiff_t n_uniq,
                                const int      *const shared,
                                const int      *const uo,
                                const int      *const ua,
-                               const int       rank,
-                               ptrdiff_t       n_bkt[4]) {
+                               LocalNodeOrder &order) {
     for (ptrdiff_t u = 0; u < n_uniq; ++u) {
         if (!uo[u] && !ua[u]) {
             continue;
         }
-        n_bkt[node_bucket(rank, owner[u], shared[u], uo[u], ua[u])] += n_per;
+        order.count(owner[u], shared[u], uo[u], n_per);
     }
 }
 #if !defined(SMESH_DISTRIBUTED_UNIQUE_MINIMAL)
@@ -605,8 +638,7 @@ static void pack_entity_nodes(const ptrdiff_t          n_uniq,
                               const int         *const shared,
                               const int         *const uo,
                               const int         *const ua,
-                              const int                rank,
-                              ptrdiff_t                cur[4],
+                              LocalNodeOrder          &order,
                               large_idx_t             *const nmap,
                               int                     *const nown,
                               idx_t                   *const ss_local) {
@@ -614,9 +646,8 @@ static void pack_entity_nodes(const ptrdiff_t          n_uniq,
         if (!uo[u] && !ua[u]) {
             continue;
         }
-        const int b = node_bucket(rank, owner[u], shared[u], uo[u], ua[u]);
         for (int t = 0; t < n_per; ++t) {
-            const ptrdiff_t w = cur[b]++;
+            const ptrdiff_t w = order.place(owner[u], shared[u], uo[u]);
             nmap[w]           = node_gid[u * (ptrdiff_t)n_per + t];
             nown[w]           = owner[u];
             ss_local[u * (ptrdiff_t)n_per + t] = (idx_t)w;

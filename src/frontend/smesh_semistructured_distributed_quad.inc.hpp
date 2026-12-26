@@ -303,31 +303,26 @@ std::shared_ptr<Mesh> to_semistructured_distributed_quad(const int              
         }
     }
 
-    ptrdiff_t n_bkt[4] = {0, 0, 0, 0};
+    LocalNodeOrder order(rank, size);
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) {
             continue;
         }
         const int sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        n_bkt[node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i])]++;
+        order.count(coarse_owner[i], sh, c_uo[i]);
     }
     if (nxedge > 0) {
-        count_entity_nodes(n_edge_uniq, nxedge, edge_owner, edge_shared, edge_uo, edge_ua, rank, n_bkt);
+        count_entity_nodes(n_edge_uniq, nxedge, edge_owner, edge_shared, edge_uo, edge_ua, order);
     }
     if (nxf > 0) {
-        count_entity_nodes(n_e_tot, nxf, vol_owner, vol_shared, vol_uo, vol_ua, rank, n_bkt);
+        count_entity_nodes(n_e_tot, nxf, vol_owner, vol_shared, vol_uo, vol_ua, order);
     }
-
-    ptrdiff_t off[5];
-    off[0] = 0;
-    for (int k = 0; k < 4; ++k) {
-        off[k + 1] = off[k] + n_bkt[k];
-    }
-    const ptrdiff_t n_owned  = off[2];
-    const ptrdiff_t n_shared = n_bkt[1];
-    const ptrdiff_t n_ghosts = n_bkt[2];
-    const ptrdiff_t n_aura   = n_bkt[3];
-    const ptrdiff_t n_local  = off[4];
+    order.start();
+    const ptrdiff_t n_owned  = order.n_owned;
+    const ptrdiff_t n_shared = order.n_shared;
+    const ptrdiff_t n_ghosts = order.n_ghosts;
+    const ptrdiff_t n_aura   = order.n_aura;
+    const ptrdiff_t n_local  = order.n_local;
     if (n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max()) {
         // Ends the job: a rank returning alone would leave the others in the collectives below.
         SMESH_ERROR("to_semistructured: local SS node count exceeds idx_t\n");
@@ -346,14 +341,12 @@ std::shared_ptr<Mesh> to_semistructured_distributed_quad(const int              
     idx_t *edge_ss   = (nxedge > 0) ? (idx_t *)SMESH_ALLOC((size_t)n_edge_uniq * (size_t)nxedge * sizeof(idx_t)) : nullptr;
     idx_t *vol_ss    = (nxf > 0) ? (idx_t *)SMESH_ALLOC((size_t)n_e_tot * (size_t)nxf * sizeof(idx_t)) : nullptr;
 
-    ptrdiff_t cur[4] = {off[0], off[1], off[2], off[3]};
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) {
             continue;
         }
         const int       sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        const int       b  = node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i]);
-        const ptrdiff_t w  = cur[b]++;
+        const ptrdiff_t w  = order.place(coarse_owner[i], sh, c_uo[i]);
         nmap[w]            = coarse_nmap[i];
         nown[w]            = coarse_owner[i];
         corner_ss[i]       = (idx_t)w;
@@ -382,7 +375,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_quad(const int              
         } else {
             fill_flat_node_gids(n_edge_uniq, nxedge, edge_base, edge_gid, edge_node_gid);
         }
-        pack_entity_nodes(n_edge_uniq, nxedge, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, rank, cur, nmap, nown, edge_ss);
+        pack_entity_nodes(n_edge_uniq, nxedge, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, order, nmap, nown, edge_ss);
     }
     if (nxf > 0) {
         if (hierarchical_ordering) {
@@ -402,7 +395,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_quad(const int              
         } else {
             fill_flat_node_gids(n_e_tot, nxf, vol_base, vol_gid, vol_node_gid);
         }
-        pack_entity_nodes(n_e_tot, nxf, vol_node_gid, vol_owner, vol_shared, vol_uo, vol_ua, rank, cur, nmap, nown, vol_ss);
+        pack_entity_nodes(n_e_tot, nxf, vol_node_gid, vol_owner, vol_shared, vol_uo, vol_ua, order, nmap, nown, vol_ss);
     }
     SMESH_FREE(edge_node_gid);
     SMESH_FREE(vol_node_gid);
