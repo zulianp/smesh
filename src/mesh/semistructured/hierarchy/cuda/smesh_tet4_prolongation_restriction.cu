@@ -76,7 +76,7 @@ static int cu_tet4_to_macrotet4_prolongation_tpl(
   cu_tet4_to_macrotet4_prolongation_kernel<From, To><<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(
           coarse_nnodes, coarse_rowptr, coarse_colidx, fine_node_map, vec_size, from, to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 
@@ -183,7 +183,7 @@ static int cu_macrotet4_to_tet4_restriction_tpl(
   cu_macrotet4_to_tet4_restriction_kernel<From, To><<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(
           coarse_nnodes, coarse_rowptr, coarse_colidx, fine_node_map, vec_size, from, to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 
@@ -320,7 +320,7 @@ static int cu_macrotet4_to_tet4_prolongation_element_based_tpl(
   cu_macrotet4_to_tet4_prolongation_element_based_kernel<From, To>
           <<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(nelements, elements, vec_size, from_stride, from, to_stride, to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 
@@ -458,7 +458,7 @@ static int cu_macrotet4_to_tet4_restriction_element_based_tpl(
   cu_macrotet4_to_tet4_restriction_element_based_kernel<From, To><<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(
           nelements, elements, element_to_node_incidence_count, vec_size, from_stride, from, to_stride, to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 

@@ -8,6 +8,7 @@
 #include "smesh_jacobians.hpp"
 #include "smesh_mesh.hpp"
 #include "smesh_ssquad4.hpp"
+#include "smesh_sstet4.hpp"
 
 namespace smesh {
     namespace {
@@ -59,7 +60,17 @@ namespace smesh {
                 return quad4_fff_fill(nelements, macro_elements, points, 0.5, 0.5, stride, fff);
             }
 
-            if (is_semistructured_type(element_type)) {
+            if (is_semistructured_type(element_type) && is_tet_ss_family(element_type)) {
+                // The macro tetrahedron through its four corner nodes.
+                const int L = semistructured_level(element_type);
+                const idx_t *const SMESH_RESTRICT macro_elements[4] = {elements[sstet4_lidx(L, 0, 0, 0)],
+                                                                       elements[sstet4_lidx(L, L, 0, 0)],
+                                                                       elements[sstet4_lidx(L, 0, L, 0)],
+                                                                       elements[sstet4_lidx(L, 0, 0, L)]};
+                return tet4_fff_fill(nelements, macro_elements, points, stride, fff);
+            }
+
+            if (is_semistructured_type(element_type) && is_hex_ss_family(element_type)) {
                 return sshex8_macro_fff_fill(
                         proteus_hex_micro_elements_per_dim(element_type), nelements, elements, points, stride, fff);
             }

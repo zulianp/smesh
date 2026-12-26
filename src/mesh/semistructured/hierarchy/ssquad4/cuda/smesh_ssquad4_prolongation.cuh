@@ -16,7 +16,7 @@ int cu_ssquad4_hierarchical_prolongation(
     const ptrdiff_t to_stride, void *const SMESH_RESTRICT to, void *stream);
 
 int cu_ssquad4_prolongate(
-    const ptrdiff_t nelements, const int from_level,
+    const ptrdiff_t nelements, const ptrdiff_t stride, const int from_level,
     const int from_level_stride, idx_t *const SMESH_RESTRICT from_elements,
     const int to_level, const int to_level_stride,
     idx_t *const SMESH_RESTRICT to_elements, const int vec_size,

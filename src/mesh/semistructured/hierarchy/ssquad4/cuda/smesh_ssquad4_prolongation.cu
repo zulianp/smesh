@@ -90,7 +90,7 @@ static int cu_ssquad4_hierarchical_prolongation_tpl(
   cu_ssquad4_hierarchical_prolongation_kernel<From, To><<<n_blocks, block_size, 0, (cudaStream_t)stream>>>(
           level, nelements, stride, elements, vec_size, from_stride, from, to_stride, to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 
@@ -305,7 +305,7 @@ int cu_ssquad4_prolongate_tpl(const ptrdiff_t nelements, const ptrdiff_t stride,
                                                                                                           to_stride,
                                                                                                           to);
 
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 

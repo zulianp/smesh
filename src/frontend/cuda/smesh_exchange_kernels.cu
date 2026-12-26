@@ -81,8 +81,7 @@ int copy(const ptrdiff_t n, const ptrdiff_t block_size,
     SMESH_ERROR("device copy by index: elements of %zu bytes\n", element_size);
     return SMESH_FAILURE;
   }
-  SMESH_CUDA_CHECK(cudaPeekAtLastError());
-  SMESH_DEBUG_SYNCHRONIZE();
+  SMESH_CHECK_LAUNCH(stream);
   return SMESH_SUCCESS;
 }
 } // namespace

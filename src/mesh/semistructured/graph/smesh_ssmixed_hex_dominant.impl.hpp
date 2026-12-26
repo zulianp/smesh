@@ -2,6 +2,7 @@
 #define SMESH_SSMIXED_HEX_DOMINANT_IMPL_HPP
 
 #include "smesh_sspyramid.hpp"
+#include "smesh_neighbor_buffers.hpp"
 #include "smesh_sswedge.hpp"
 
 #include <map>
@@ -72,9 +73,11 @@ static int mixed_hex_dominant_build_edge_graph_from_n2e(
         idx_t                                                                        **out_colidx) {
     count_t *rowptr = (count_t *)SMESH_ALLOC((nnodes + 1) * sizeof(count_t));
     rowptr[0]       = 0;
+    // The edges of an element at one of its nodes.
+    const NeighborBuffers<idx_t> buffers(nnodes, n2eptr, 4);
 #pragma omp parallel for
     for (ptrdiff_t node = 0; node < nnodes; ++node) {
-        idx_t   n2nbuff[2048];
+        idx_t *const n2nbuff = buffers.local();
         count_t ebegin  = n2eptr[node];
         count_t eend    = n2eptr[node + 1];
         idx_t   nneighs = 0;
@@ -145,7 +148,7 @@ static int mixed_hex_dominant_build_edge_graph_from_n2e(
     idx_t *colidx = (idx_t *)SMESH_ALLOC(rowptr[nnodes] * sizeof(idx_t));
 #pragma omp parallel for
     for (ptrdiff_t node = 0; node < nnodes; ++node) {
-        idx_t   n2nbuff[2048];
+        idx_t *const n2nbuff = buffers.local();
         count_t ebegin  = n2eptr[node];
         count_t eend    = n2eptr[node + 1];
         idx_t   nneighs = 0;

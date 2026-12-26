@@ -2,6 +2,7 @@
 #define SMESH_GRAPH_IMPL_HPP
 
 #include "smesh_alloc.hpp"
+#include "smesh_neighbor_buffers.hpp"
 #include "smesh_graph.hpp"
 #include "smesh_tracer.hpp"
 
@@ -336,6 +337,7 @@ static int create_crs_graph_faster(
         nelements, nnodes, nnodesxelem, elems, &n2eptr, &elindex);
 
     rowptr[0] = 0;
+    const NeighborBuffers<idx_t> buffers(nnodes, n2eptr, nnodesxelem);
 
     ptrdiff_t overestimated_nnz = 0;
 #pragma omp parallel for reduction(+ : overestimated_nnz)
@@ -349,7 +351,7 @@ static int create_crs_graph_faster(
     colidx = (idx_t *)SMESH_ALLOC(overestimated_nnz * sizeof(idx_t));
 
     ptrdiff_t coloffset = 0;
-    idx_t n2nbuff[2048];
+    idx_t *const n2nbuff = buffers.local();
     for (ptrdiff_t node = 0; node < nnodes; ++node) {
       const count_t ebegin = n2eptr[node];
       const count_t eend = n2eptr[node + 1];
@@ -361,7 +363,7 @@ static int create_crs_graph_faster(
 
         for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
           const idx_t neighnode = elems[edof_i][eidx];
-          assert(nneighs < 2048);
+          assert(static_cast<ptrdiff_t>(nneighs) < buffers.size());
           n2nbuff[nneighs++] = neighnode;
         }
       }
@@ -679,11 +681,12 @@ static int create_crs_graph_upper_triangular_from_n2e(
 
   {
     rowptr[0] = 0;
+    const NeighborBuffers<idx_t> buffers(nnodes, n2eptr, nnodesxelem);
 
     {
 #pragma omp parallel for
       for (ptrdiff_t node = 0; node < nnodes; ++node) {
-        idx_t n2nbuff[4096];
+        idx_t *const n2nbuff = buffers.local();
 
         const count_t ebegin = n2eptr[node];
         const count_t eend = n2eptr[node + 1];
@@ -697,7 +700,7 @@ static int create_crs_graph_upper_triangular_from_n2e(
           for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
             const idx_t neighnode = elems[edof_i][eidx];
             if (neighnode > node) {
-              assert(nneighs < 4096);
+              assert(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = neighnode;
             }
           }
@@ -718,7 +721,7 @@ static int create_crs_graph_upper_triangular_from_n2e(
       {
 #pragma omp parallel for
         for (ptrdiff_t node = 0; node < nnodes; ++node) {
-          idx_t n2nbuff[4096];
+          idx_t *const n2nbuff = buffers.local();
           const count_t ebegin = n2eptr[node];
           const count_t eend = n2eptr[node + 1];
 
@@ -731,7 +734,7 @@ static int create_crs_graph_upper_triangular_from_n2e(
             for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
               const idx_t neighnode = elems[edof_i][eidx];
               if (neighnode > node) {
-                assert(nneighs < 4096);
+                assert(static_cast<ptrdiff_t>(nneighs) < buffers.size());
                 n2nbuff[nneighs++] = neighnode;
               }
             }

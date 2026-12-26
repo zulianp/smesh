@@ -1504,7 +1504,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
         SMESH_FREE(global2owned);
     }
 
-    const double *qx = nullptr;
+    const real_t *qx = nullptr;
     if (use_GLL) {
         switch (level) {
             case 2:

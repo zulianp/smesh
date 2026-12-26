@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <vector>
@@ -168,11 +170,46 @@ static int test_sstet4_microtets() {
     return SMESH_TEST_SUCCESS;
 }
 
+// Every node of the fine lattice is in a micro tetrahedron of the coarse one, whose weights give its position back:
+// ratios of the levels that are no power of two round.
+template <typename T>
+static int test_sstet4_transfer_weights() {
+    for (int coarse = 1; coarse <= 4; ++coarse) {
+        std::vector<int> x(sstet4_nxe(coarse)), y(x), z(x);
+        sstet4_transfer::fill_lattice_coords(coarse, x.data(), y.data(), z.data());
+        for (int fine = coarse; fine <= 12; fine += coarse) {
+            for (int k = 0; k <= fine; ++k) {
+                for (int j = 0; j <= fine - k; ++j) {
+                    for (int i = 0; i <= fine - k - j; ++i) {
+                        const T p[3] = {T(i) * T(coarse) / T(fine), T(j) * T(coarse) / T(fine), T(k) * T(coarse) / T(fine)};
+                        int     node[4];
+                        T       w[4];
+                        SMESH_TEST_ASSERT(sstet4_transfer::find_weights(
+                                                  coarse, p[0], p[1], p[2], x.data(), y.data(), z.data(), node, w) ==
+                                          SMESH_SUCCESS);
+                        T q[3] = {-p[0], -p[1], -p[2]};
+                        for (int a = 0; a < 4; ++a) {
+                            q[0] += w[a] * x[node[a]];
+                            q[1] += w[a] * y[node[a]];
+                            q[2] += w[a] * z[node[a]];
+                        }
+                        const T tol = 64 * std::numeric_limits<T>::epsilon();
+                        SMESH_TEST_ASSERT(std::abs(q[0]) < tol && std::abs(q[1]) < tol && std::abs(q[2]) < tol);
+                    }
+                }
+            }
+        }
+    }
+    return SMESH_TEST_SUCCESS;
+}
+
 int main(int argc, char *argv[]) {
     SMESH_UNIT_TEST_INIT(argc, argv);
     SMESH_RUN_TEST(test_sstet4_lidx_bijective);
     SMESH_RUN_TEST(test_sstet4_two_tets_shared_face);
     SMESH_RUN_TEST(test_sstet4_microtets);
+    SMESH_RUN_TEST(test_sstet4_transfer_weights<double>);
+    SMESH_RUN_TEST(test_sstet4_transfer_weights<float>);
     SMESH_UNIT_TEST_FINALIZE();
     return SMESH_UNIT_TEST_ERR();
 }
