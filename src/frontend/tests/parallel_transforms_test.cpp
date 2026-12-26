@@ -1948,6 +1948,34 @@ static int test_refine_level_one_types() {
     return SMESH_TEST_SUCCESS;
 }
 
+/// The blocks of a mesh have the nodes of their common faces in common.
+static int test_promote_blocks() {
+    auto self = Communicator::self();
+    for (const enum ElemType type : {TET10, TET15}) {
+        auto whole  = promote_to(type, Mesh::create_tet4_cube(self, 3, 2, 2));
+        auto blocks = promote_to(type, arranged(Mesh::create_tet4_cube(self, 3, 2, 2), false, true));
+        SMESH_TEST_ASSERT(whole && blocks);
+        SMESH_TEST_ASSERT(blocks->n_blocks() > 1);
+        SMESH_TEST_EQ(blocks->n_nodes(), whole->n_nodes());
+        SMESH_TEST_EQ(blocks->n_elements(), whole->n_elements());
+        // Every node belongs to an element, and no two are at the same place.
+        std::set<std::array<geom_t, 3>> places;
+        for (size_t b = 0; b < blocks->n_blocks(); ++b) {
+            auto block = blocks->block(b);
+            SMESH_TEST_EQ(block->element_type(), type);
+            for (int i = 0; i < block->n_nodes_per_element(); ++i) {
+                for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
+                    const idx_t node = block->elements()->data()[i][e];
+                    const auto  x    = blocks->points()->data();
+                    places.insert({x[0][node], x[1][node], x[2][node]});
+                }
+            }
+        }
+        SMESH_TEST_EQ(static_cast<ptrdiff_t>(places.size()), blocks->n_nodes());
+    }
+    return SMESH_TEST_SUCCESS;
+}
+
 /// A side inside the mesh has an element on both sides. A selection takes it once, from the element it has in
 /// the whole mesh, also where the two are different ranks', and where a hexahedron meets two tetrahedra.
 static int test_sides_inside_the_mesh_are_taken_once() {
@@ -2139,6 +2167,7 @@ int main(int argc, char **argv) {
     SMESH_UNIT_TEST_INIT(argc, argv);
     SMESH_RUN_TEST(test_serial_trishell3_refine);
     SMESH_RUN_TEST(test_refine_level_one_types);
+    SMESH_RUN_TEST(test_promote_blocks);
     SMESH_RUN_TEST(test_conversion_to_tet4_conforms);
     SMESH_RUN_TEST(test_sides_inside_the_mesh_are_taken_once);
     SMESH_RUN_TEST(test_mpi_hex8_refine);

@@ -6402,6 +6402,42 @@ std::shared_ptr<Mesh> promote_to(const enum ElemType element_type,
       cmap;
 
   cmap[std::make_pair(TET4, TET15)] = [](Mesh &mesh) -> std::shared_ptr<Mesh> {
+    if (mesh.n_blocks() > 1) {
+      // As one block, so that the nodes on the faces between blocks are shared.
+      auto all = create_host_buffer<idx_t>(4, mesh.n_elements());
+      ptrdiff_t offset = 0;
+      for (size_t b = 0; b < mesh.n_blocks(); ++b) {
+        auto block = mesh.block(b);
+        for (int k = 0; k < 4; ++k) {
+          std::copy_n(block->elements()->data()[k], block->n_elements(),
+                      all->data()[k] + offset);
+        }
+        offset += block->n_elements();
+      }
+      auto flat = promote_to(TET15, std::make_shared<Mesh>(mesh.comm(), TET4,
+                                                           all, mesh.points()));
+
+      std::vector<std::shared_ptr<Mesh::Block>> blocks;
+      offset = 0;
+      for (size_t b = 0; b < mesh.n_blocks(); ++b) {
+        auto block = mesh.block(b);
+        const ptrdiff_t n = block->n_elements();
+        auto elements = create_host_buffer<idx_t>(15, n);
+        for (int k = 0; k < 15; ++k) {
+          std::copy_n(flat->elements(0)->data()[k] + offset, n,
+                      elements->data()[k]);
+        }
+        auto new_block = std::make_shared<Mesh::Block>();
+        new_block->set_name(block->name());
+        new_block->set_element_type(TET15);
+        new_block->set_elements(elements);
+        new_block->inherit_geom_map(block->geom_map());
+        blocks.push_back(new_block);
+        offset += n;
+      }
+      return std::make_shared<Mesh>(mesh.comm(), blocks, flat->points());
+    }
+
     auto elements = create_host_buffer<idx_t>(15, mesh.n_elements(0));
     auto n2n_upper_triangular = mesh.node_to_node_graph_upper_triangular();
     auto n2n_upper_triangular_ptr = n2n_upper_triangular->rowptr()->data();
@@ -6551,49 +6587,6 @@ std::shared_ptr<Mesh> promote_to(const enum ElemType element_type,
     SMESH_ERROR("Promotion to %s is not supported for distributed meshes\n",
                 type_to_string(element_type));
     return nullptr;
-  }
-
-  if (mesh->n_blocks() == 1) {
-    return attach_sets(it->second(*mesh));
-  }
-
-  if (element_type == TET15) {
-    auto n2n_upper_triangular = mesh->node_to_node_graph_upper_triangular();
-    auto n2n_upper_triangular_ptr = n2n_upper_triangular->rowptr()->data();
-    auto n2n_upper_triangular_idx = n2n_upper_triangular->colidx()->data();
-
-    std::vector<std::shared_ptr<Mesh::Block>> blocks;
-    blocks.reserve(mesh->n_blocks());
-    SharedBuffer<geom_t *> points;
-    ptrdiff_t n_new_nodes = 0;
-
-    for (size_t b = 0; b < mesh->n_blocks(); ++b) {
-      auto block = mesh->block(static_cast<block_idx_t>(b));
-      auto hft = mesh->half_face_table(static_cast<block_idx_t>(b));
-      auto elements = create_host_buffer<idx_t>(15, block->n_elements());
-
-      mesh_tet4_to_tet15(block->n_elements(), mesh->n_nodes(),
-                         block->elements()->data(), n2n_upper_triangular_ptr,
-                         n2n_upper_triangular_idx, hft->data(),
-                         elements->data(), b == 0 ? &n_new_nodes : nullptr);
-
-      if (b == 0) {
-        points = create_host_buffer<geom_t>(3, n_new_nodes);
-        mesh_tet4_to_tet15_points(
-            block->n_elements(), mesh->n_nodes(), mesh->points()->data(),
-            n2n_upper_triangular_ptr, n2n_upper_triangular_idx,
-            elements->data(), points->data());
-      }
-
-      auto new_block = std::make_shared<Mesh::Block>();
-      new_block->set_name(block->name());
-      new_block->set_element_type(TET15);
-      new_block->inherit_geom_map(block->geom_map());
-      new_block->set_elements(elements);
-      blocks.push_back(new_block);
-    }
-
-    return attach_sets(std::make_shared<Mesh>(mesh->comm(), blocks, points));
   }
 
   return attach_sets(it->second(*mesh));
