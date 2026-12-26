@@ -995,6 +995,30 @@ int test_sideset_select_propagate_cube_mesh() {
   return SMESH_TEST_SUCCESS;
 }
 
+// An element has one dimension more than its sides; the refined ones that of
+// the element they refine.
+int test_manifold_dim() {
+  for (const auto type : {EDGE2, EDGE3, EDGESHELL2, EDGESHELL3, TRI3, TRI6,
+                          TRISHELL3, TRISHELL6, QUAD4, QUAD9, QUADSHELL4,
+                          QUADSHELL9, TET4, TET10, HEX8, HEX27}) {
+    SMESH_TEST_EQ(elem_manifold_dim(side_type(type)),
+                  elem_manifold_dim(type) - 1);
+  }
+  for (const auto type : {HEX8, TET4, WEDGE6, PYRAMID5, QUAD4, QUADSHELL4}) {
+    for (const int level : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
+      const auto refined = semistructured_type(type, level);
+      SMESH_TEST_EQ(elem_manifold_dim(refined), elem_manifold_dim(type));
+      if (elem_sides_homogeneous(type)) {
+        SMESH_TEST_EQ(elem_manifold_dim(side_type(refined)),
+                      elem_manifold_dim(type) - 1);
+      }
+    }
+  }
+  SMESH_TEST_EQ(elem_manifold_dim(BEAM2), 1);
+  SMESH_TEST_ASSERT(!is_semistructured_type(BEAM2));
+  return SMESH_TEST_SUCCESS;
+}
+
 int test_hex27_element_contract() {
   SMESH_TEST_ASSERT(HEX27 != PROTEUS_HEX27);
   SMESH_TEST_EQ(type_from_string("HEX27"), HEX27);
@@ -2004,6 +2028,7 @@ int main(int argc, char *argv[]) {
   SMESH_RUN_TEST(test_refine_registry_empty);
   SMESH_RUN_TEST(test_sideset_map_refine_unsupported);
   SMESH_RUN_TEST(test_sideset_select_propagate_cube_mesh);
+  SMESH_RUN_TEST(test_manifold_dim);
   SMESH_RUN_TEST(test_hex27_element_contract);
   SMESH_RUN_TEST(test_hex27_cube_uses_conventional_ordering);
   SMESH_RUN_TEST(test_local_side_table_higher_order_exodus);
