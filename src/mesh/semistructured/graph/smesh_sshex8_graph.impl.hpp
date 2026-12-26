@@ -430,7 +430,7 @@ namespace smesh {
                                  ptrdiff_t                                              *n_unique_nodes_out,
                                  ptrdiff_t                                              *interior_start_out) {
         static const enum ElemType m_element_type = HEX8;
-        SMESH_ASSERT(L >= 2);
+        SMESH_ASSERT(L >= 1);
 
         // double tick = time_seconds();
 
@@ -736,7 +736,7 @@ namespace smesh {
             const block_idx_t *const *const                                                  hnbb,
             ptrdiff_t                                                                       *n_unique_nodes_out,
             ptrdiff_t                                                                       *interior_start_out) {
-        SMESH_ASSERT(L >= 2);
+        SMESH_ASSERT(L >= 1);
         SMESH_ASSERT(n_blocks >= 1);
 
         // double tick = time_seconds();

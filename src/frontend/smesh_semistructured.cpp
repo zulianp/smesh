@@ -191,11 +191,45 @@ namespace smesh {
     }
 
     // FIXME hardcoded for sshex8
+    /// The same mesh with the linear element types for the semi-structured ones of level 1, whose corners are in
+    /// lattice order. Null for a mesh that is refined already.
+    static std::shared_ptr<Mesh> with_linear_types(const std::shared_ptr<Mesh> &mesh) {
+        auto linear = mesh->clone();
+        for (size_t b = 0; b < linear->n_blocks(); ++b) {
+            auto                block = linear->block(b);
+            const enum ElemType type  = block->element_type();
+            if (!is_semistructured_type(type)) {
+                continue;
+            }
+            const enum ElemType family = ss_source_family(type);
+            int                 corners[8], n_corners = 0;
+            if (semistructured_level(type) != 1 || !ss_source_family_corners(family, 1, corners, &n_corners)) {
+                fprintf(stderr, "to_semistructured: block '%s' of %s is refined already\n", block->name().c_str(), type_to_string(type));
+                return nullptr;
+            }
+            const ptrdiff_t n        = block->n_elements();
+            auto            elements = create_host_buffer<idx_t>(n_corners, n);
+            for (int k = 0; k < n_corners; ++k) {
+                memcpy(elements->data()[k], block->elements()->data()[corners[k]], (size_t)n * sizeof(idx_t));
+            }
+            block->set_elements(elements);
+            block->set_element_type(family);
+        }
+        return linear;
+    }
+
     std::shared_ptr<Mesh> to_semistructured(const int                    level,
                                             const std::shared_ptr<Mesh> &mesh,
                                             const bool                   hiearchical_ordering,
                                             const bool                   use_GLL) {
         SMESH_TRACE_SCOPE("to_semistructured");
+
+        for (size_t b = 0; b < mesh->n_blocks(); ++b) {
+            if (is_semistructured_type(mesh->block(b)->element_type())) {
+                auto linear = with_linear_types(mesh);
+                return linear ? to_semistructured(level, linear, hiearchical_ordering, use_GLL) : nullptr;
+            }
+        }
 
         if (mesh->is_distributed()) {
             return to_semistructured_distributed(level, mesh, use_GLL, hiearchical_ordering);

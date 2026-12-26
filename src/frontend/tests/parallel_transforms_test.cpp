@@ -1910,6 +1910,44 @@ struct WholeMesh {
     }
 };
 
+/// Whether the elements of two meshes, taken block after block, have their nodes at the same places.
+static bool same_elements(Mesh &a, Mesh &b) {
+    const auto places = [](Mesh &mesh) {
+        std::vector<geom_t> ret;
+        for (size_t k = 0; k < mesh.n_blocks(); ++k) {
+            auto block = mesh.block(k);
+            for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
+                for (int i = 0; i < block->n_nodes_per_element(); ++i) {
+                    for (int d = 0; d < mesh.spatial_dimension(); ++d) ret.push_back(mesh.points()->data()[d][block->elements()->data()[i][e]]);
+                }
+            }
+        }
+        return ret;
+    };
+    return a.n_nodes() == b.n_nodes() && places(a) == places(b);
+}
+
+/// An element of level 1 has the corners of the linear one, in lattice order.
+static int test_refine_level_one_types() {
+    auto self = Communicator::self();
+    for (const int level : {1, 2, 3, 4}) {
+        auto hex  = to_semistructured(level, Mesh::create_cube(self, HEX8, 3, 2, 2));
+        auto hex1 = to_semistructured(level, Mesh::create_cube(self, PROTEUS_HEX8, 3, 2, 2));
+        SMESH_TEST_ASSERT(hex && hex1 && same_elements(*hex, *hex1));
+        for (const auto &mesh : {Mesh::create_square(self, QUAD4, 3, 2),
+                                 Mesh::create_cube(self, TET4, 2, 2, 2),
+                                 extrude(Mesh::create_tri3_square(self, 2, 2), 1, 2),
+                                 arranged(Mesh::create_cube(self, HEX8, 3, 2, 2), false, true)}) {
+            auto once  = to_semistructured(level, mesh);
+            auto twice = to_semistructured(level, to_semistructured(1, mesh));
+            SMESH_TEST_ASSERT(once && twice && same_elements(*once, *twice));
+        }
+    }
+    // Refined already: refused
+    SMESH_TEST_ASSERT(!to_semistructured(2, to_semistructured(2, Mesh::create_cube(self, HEX8, 2, 2, 2))));
+    return SMESH_TEST_SUCCESS;
+}
+
 /// A side inside the mesh has an element on both sides. A selection takes it once, from the element it has in
 /// the whole mesh, also where the two are different ranks', and where a hexahedron meets two tetrahedra.
 static int test_sides_inside_the_mesh_are_taken_once() {
@@ -2100,6 +2138,7 @@ static int test_conversion_to_tet4_conforms() {
 int main(int argc, char **argv) {
     SMESH_UNIT_TEST_INIT(argc, argv);
     SMESH_RUN_TEST(test_serial_trishell3_refine);
+    SMESH_RUN_TEST(test_refine_level_one_types);
     SMESH_RUN_TEST(test_conversion_to_tet4_conforms);
     SMESH_RUN_TEST(test_sides_inside_the_mesh_are_taken_once);
     SMESH_RUN_TEST(test_mpi_hex8_refine);
