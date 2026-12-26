@@ -7,7 +7,6 @@
 #include "smesh_adjacency.hpp"
 #include "smesh_graph.hpp"
 #include "smesh_sort.hpp"
-#include "smesh_ssquad4_graph.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -682,10 +681,8 @@ int create_multiblock_edge_graph_from_n2e(
             }
           }
           SMESH_ASSERT(lidx != -1);
-          static int quad4_edge_connectivity[4][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}};
-          for (int d = 0; d < 2; ++d) {
-            const idx_t neighnode =
-                block_elems[quad4_edge_connectivity[lidx][d]][eidx];
+          for (int d = 1; d < 4; d += 2) {
+            const idx_t neighnode = block_elems[(lidx + d) % 4][eidx];
             if (static_cast<ptrdiff_t>(neighnode) > node) {
               SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = neighnode;
@@ -804,10 +801,8 @@ int create_multiblock_edge_graph_from_n2e(
             }
           }
           SMESH_ASSERT(lidx != -1);
-          static int quad4_edge_connectivity[4][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}};
-          for (int d = 0; d < 2; ++d) {
-            const idx_t neighnode =
-                block_elems[quad4_edge_connectivity[lidx][d]][eidx];
+          for (int d = 1; d < 4; d += 2) {
+            const idx_t neighnode = block_elems[(lidx + d) % 4][eidx];
             if (static_cast<ptrdiff_t>(neighnode) > node) {
               SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = neighnode;

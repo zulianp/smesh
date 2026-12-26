@@ -240,8 +240,8 @@ namespace smesh {
                 (*this)(2, 3) = 5;
 
                 (*this)(3, 0) = 0;
-                (*this)(3, 1) = 1;
-                (*this)(3, 2) = 2;
+                (*this)(3, 1) = 2;
+                (*this)(3, 2) = 1;
 
                 (*this)(4, 0) = 3;
                 (*this)(4, 1) = 4;
@@ -265,9 +265,9 @@ namespace smesh {
                 (*this)(3, 2) = 4;
 
                 (*this)(4, 0) = 0;
-                (*this)(4, 1) = 1;
+                (*this)(4, 1) = 3;
                 (*this)(4, 2) = 2;
-                (*this)(4, 3) = 3;
+                (*this)(4, 3) = 1;
             } else if (element_type == EDGE2 || element_type == EDGESHELL2 || element_type == EDGE3 ||
                        element_type == EDGESHELL3) {
                 (*this)(0, 0) = 0;
