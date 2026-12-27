@@ -8022,14 +8022,42 @@ skin_sidesets(const std::shared_ptr<Mesh> &mesh) {
   return result;
 }
 
+/// The sides as elements of their type. create_surface_from_sideset gives the
+/// nodes of refined triangles in lattice order; there is an element type for
+/// them at level 2 only, TRISHELL6 with its corners first.
+static std::pair<enum ElemType, std::shared_ptr<Buffer<idx_t *>>>
+sides_as_elements(const std::shared_ptr<Mesh> &mesh,
+                  const std::shared_ptr<Sideset> &sideset) {
+  auto ret = create_surface_from_sideset(mesh, sideset);
+  const enum ElemType parent = mesh->element_type(sideset->block_id());
+  if (!ret.second || !is_semistructured_type(parent) ||
+      is_semistructured_type(ret.first) || ret.first == TRISHELL3 ||
+      elem_manifold_dim(parent) != 3) {
+    return ret;
+  }
+  if (ret.first != TRISHELL6) {
+    fprintf(stderr,
+            "mesh_from_sideset: no element type for the triangles on %s\n",
+            type_to_string(parent));
+    return {INVALID, nullptr};
+  }
+
+  static constexpr int lattice[6] = {0, 2, 5, 1, 4, 3};
+  const ptrdiff_t n = ret.second->extent(1);
+  auto elements = create_host_buffer<idx_t>(6, n);
+  for (int k = 0; k < 6; ++k) {
+    std::copy_n(ret.second->data()[lattice[k]], n, elements->data()[k]);
+  }
+  return {TRISHELL6, elements};
+}
+
 #ifdef SMESH_ENABLE_MPI
 
 // FIXME: This is AI Slop code, it should be simplified and optimized
 std::shared_ptr<Mesh>
 mesh_from_sideset_parallel(const std::shared_ptr<Mesh> &mesh,
                            const std::shared_ptr<Sideset> &sideset) {
-  auto [surface_type, surface_elements] =
-      create_surface_from_sideset(mesh, sideset);
+  auto [surface_type, surface_elements] = sides_as_elements(mesh, sideset);
   if (!surface_elements) {
     return nullptr;
   }
@@ -8338,8 +8366,7 @@ mesh_from_sideset(const std::shared_ptr<Mesh> &mesh,
   }
 #endif
 
-  auto [surface_type, surface_elements] =
-      create_surface_from_sideset(mesh, sideset);
+  auto [surface_type, surface_elements] = sides_as_elements(mesh, sideset);
   if (!surface_elements) {
     return nullptr;
   }

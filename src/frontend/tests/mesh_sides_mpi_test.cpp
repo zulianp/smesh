@@ -147,6 +147,27 @@ static int test_surface_is_closed() {
     auto surface = skin(Mesh::create_tet4_cube(comm, 3, 3, 3));
     SMESH_TEST_ASSERT(surface_is_closed(surface));
     SMESH_TEST_ASSERT(surface_is_closed(skin(Mesh::create_hex8_cube(comm, 3, 3, 3))));
+    SMESH_TEST_ASSERT(surface_is_closed(skin(promote_to(HEX27, Mesh::create_hex8_cube(comm, 3, 3, 3)))));
+
+    // The faces of refined tetrahedra at level 2 are those of the promoted ones
+    auto       second = skin(promote_to(TET10, Mesh::create_tet4_cube(comm, 3, 3, 3)));
+    auto       fine   = skin(to_semistructured(2, Mesh::create_tet4_cube(comm, 3, 3, 3)));
+    const auto places = [](const Mesh &mesh) {
+        std::vector<geom_t> ret;
+        for (ptrdiff_t e = 0; e < mesh.n_elements(0); ++e) {
+            for (int i = 0; i < 6; ++i) {
+                for (int d = 0; d < 3; ++d) ret.push_back(mesh.points()->data()[d][mesh.elements(0)->data()[i][e]]);
+            }
+        }
+        return ret;
+    };
+    SMESH_TEST_ASSERT(second && fine);
+    SMESH_TEST_EQ(second->element_type(0), TRISHELL6);
+    SMESH_TEST_EQ(fine->element_type(0), TRISHELL6);
+    SMESH_TEST_ASSERT(surface_is_closed(second) && surface_is_closed(fine));
+    SMESH_TEST_ASSERT(places(*second) == places(*fine));
+    // Without a type above
+    SMESH_TEST_ASSERT(!skin(to_semistructured(3, Mesh::create_tet4_cube(comm, 2, 2, 2))));
 
     auto open = create_host_buffer<idx_t>(3, surface->n_elements() - 1);
     for (int d = 0; d < 3; ++d) {
