@@ -5,29 +5,15 @@
 namespace smesh {
 
 #define SMESH_EXPLICIT_INSTANTIATE_SSMIXED(IDX_T)                                                          \
-    template int ssmixed_hex_tet_generate_elements_blocks<IDX_T>(                                          \
+    template void ssmixed_hex_dominant_cut_points<IDX_T, geom_t>(                                          \
             const int,                                                                                     \
             const ptrdiff_t,                                                                               \
             const enum ElemType *const,                                                                    \
             const ptrdiff_t *const,                                                                        \
-            const ptrdiff_t,                                                                               \
             const IDX_T *const SMESH_RESTRICT *const SMESH_RESTRICT *const SMESH_RESTRICT,                 \
-            IDX_T *const SMESH_RESTRICT *const SMESH_RESTRICT *const SMESH_RESTRICT,                       \
-            const element_idx_t *const *const,                                                             \
-            const block_idx_t *const *const,                                                               \
-            ptrdiff_t *,                                                                                   \
-            ptrdiff_t *);                                                                                  \
-    template int ssmixed_hex_tet_hierarchical_renumbering_blocks<IDX_T>(                                   \
-            const int,                                                                                     \
-            const int,                                                                                     \
-            int *const,                                                                                    \
-            const ptrdiff_t,                                                                               \
-            const enum ElemType *const,                                                                    \
-            const ptrdiff_t *const,                                                                        \
-            const ptrdiff_t,                                                                               \
-            IDX_T *const SMESH_RESTRICT *const SMESH_RESTRICT *const SMESH_RESTRICT,                       \
-            IDX_T *const SMESH_RESTRICT,                                                                   \
-            const bool);                                                                                   \
+            const CutQuads &,                                                                              \
+            const geom_t *const SMESH_RESTRICT *const SMESH_RESTRICT,                                      \
+            geom_t *const SMESH_RESTRICT *const SMESH_RESTRICT);                                           \
     template int ssmixed_hex_dominant_generate_elements_blocks<IDX_T>(                                     \
             const int,                                                                                     \
             const ptrdiff_t,                                                                               \
@@ -38,6 +24,7 @@ namespace smesh {
             IDX_T *const SMESH_RESTRICT *const SMESH_RESTRICT *const SMESH_RESTRICT,                       \
             const element_idx_t *const *const,                                                             \
             const block_idx_t *const *const,                                                               \
+            const CutQuads &,                                                                              \
             ptrdiff_t *,                                                                                   \
             ptrdiff_t *);                                                                                  \
     template int ssmixed_hex_dominant_hierarchical_renumbering_blocks<IDX_T>(                              \

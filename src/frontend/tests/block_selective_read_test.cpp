@@ -25,7 +25,7 @@ namespace {
         }
         comm->broadcast(&token, 1, 0);
         char buffer[256];
-        std::snprintf(buffer, sizeof(buffer), "/tmp/smesh_block_selective_%s_%d_%d", tag, comm->size(), token);
+        std::snprintf(buffer, sizeof(buffer), "/tmp/smesh_block_selective_%s_%d_%d", tag, Communicator::world()->size(), token);
         const Path path(buffer);
 
         if (comm->rank() == 0) {

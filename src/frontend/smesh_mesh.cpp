@@ -6,6 +6,7 @@
 #include "smesh_blocks_meta.hpp"
 #include "smesh_build.hpp"
 #include "smesh_conversion.hpp"
+#include "smesh_cut_quad.hpp"
 #include "smesh_device_buffer.hpp"
 #include "smesh_edgeset.hpp"
 #include "smesh_file_extensions.hpp"
@@ -27,6 +28,7 @@
 #include "smesh_sshex8_graph.hpp"
 #include "smesh_sshex8_mesh.hpp"
 #include "smesh_surface_is_closed.hpp"
+#include "smesh_tet4_split.hpp"
 #include "smesh_tracer.hpp"
 #include "smesh_volume_to_surface.hpp"
 #include "smesh_write.hpp"
@@ -679,6 +681,13 @@ public:
   // Node-valued data is deliberately not in this list: an element renumbering
   // permutes the connectivity arrays and leaves the node numbering alone.
   void invalidate_element_indexed_caches() {
+    drop_adjacency();
+    for (auto &b : blocks) {
+      if (b) b->invalidate_device_elements();
+    }
+  }
+
+  void drop_adjacency() {
     node_to_element_graph = nullptr;
     n2e_block_number = nullptr;
     SMESH_FREE(dual_ptr);
@@ -689,9 +698,15 @@ public:
     dual_block = nullptr;
     half_face_tables.clear();
     half_face_neighbor_blocks.clear();
-    for (auto &b : blocks) {
-      if (b) b->invalidate_device_elements();
-    }
+  }
+
+  // What is wrong once a block is added or removed: everything derived from
+  // all the blocks together.
+  void invalidate_block_caches() {
+    crs_graph = nullptr;
+    crs_graph_upper_triangular = nullptr;
+    edge_graph = nullptr;
+    drop_adjacency();
   }
 
   void clear() {
@@ -703,6 +718,7 @@ public:
     points = nullptr;
     distributed = nullptr;
     invalidate_node_indexed_caches();
+    invalidate_element_indexed_caches();
     // kernel_data                = nullptr;
   }
 
@@ -763,38 +779,55 @@ public:
                                    MEMORY_SPACE_HOST));
   }
 
-  void ensure_dual_graph() {
+  // The blocks as their sides see them: a semi-structured element has those of
+  // its family, on its corners.
+  struct Sided {
+    std::vector<enum ElemType> types;
+    std::vector<ptrdiff_t> n_elements;
+    std::vector<idx_t **> elements;
+    std::vector<std::array<idx_t *, 8>> corners;
+
+    explicit Sided(const std::vector<std::shared_ptr<Block>> &blocks)
+        : corners(blocks.size()) {
+      for (size_t b = 0; b < blocks.size(); ++b) {
+        const enum ElemType type = blocks[b]->element_type();
+        idx_t **const block_elements = blocks[b]->elements()->data();
+        types.push_back(type);
+        n_elements.push_back(blocks[b]->n_elements());
+        elements.push_back(block_elements);
+        if (is_semistructured_type(type)) {
+          int at[8];
+          int n_corners = 0;
+          types[b] = ss_source_family(type);
+          if (!ss_source_family_corners(types[b], semistructured_level(type),
+                                        at, &n_corners)) {
+            SMESH_ERROR("half_face_table: SS family %s is not supported\n",
+                        type_to_string(types[b]));
+          }
+          for (int d = 0; d < n_corners; ++d) {
+            corners[b][d] = block_elements[at[d]];
+          }
+          elements[b] = corners[b].data();
+        }
+      }
+    }
+  };
+
+  void ensure_dual_graph(const Sided &sided) {
     if (dual_ptr) {
       return;
     }
 
     const block_idx_t n_blocks = static_cast<block_idx_t>(blocks.size());
-    if (n_blocks == 1) {
-      auto block0 = blocks[0];
-      create_dual_graph(block0->n_elements(), points->extent(1),
-                        block0->element_type(), block0->elements()->data(),
-                        &dual_ptr, &dual_idx);
-      return;
-    }
-
-    std::vector<enum ElemType> element_types(n_blocks);
-    std::vector<ptrdiff_t> n_elements(n_blocks);
-    std::vector<idx_t **> elements(n_blocks);
-    for (block_idx_t i = 0; i < n_blocks; ++i) {
-      element_types[i] = blocks[i]->element_type();
-      n_elements[i] = blocks[i]->n_elements();
-      elements[i] = blocks[i]->elements()->data();
-    }
-
     block_idx_t *n2e_block = nullptr;
     count_t *n2e_ptr = nullptr;
     element_idx_t *n2e_idx = nullptr;
     create_multiblock_n2e<idx_t, count_t, element_idx_t>(
-        n_blocks, element_types.data(), n_elements.data(), elements.data(),
+        n_blocks, sided.types.data(), sided.n_elements.data(), sided.elements.data(),
         points->extent(1), &n2e_block, &n2e_ptr, &n2e_idx);
     create_multiblock_dual_graph_from_n2e<idx_t, count_t, element_idx_t>(
-        n_blocks, element_types.data(), n_elements.data(), points->extent(1),
-        elements.data(), n2e_ptr, n2e_idx, n2e_block, &dual_ptr, &dual_idx,
+        n_blocks, sided.types.data(), sided.n_elements.data(), points->extent(1),
+        sided.elements.data(), n2e_ptr, n2e_idx, n2e_block, &dual_ptr, &dual_idx,
         &dual_block);
 
     SMESH_FREE(n2e_block);
@@ -806,22 +839,27 @@ public:
     if (!half_face_tables.empty()) {
       return;
     }
-    ensure_dual_graph();
+    const Sided sided(blocks);
     const block_idx_t n_blocks = static_cast<block_idx_t>(blocks.size());
     half_face_tables.resize(n_blocks);
     half_face_neighbor_blocks.resize(n_blocks);
 
-    std::vector<enum ElemType> element_types(n_blocks);
-    std::vector<ptrdiff_t> n_elements(n_blocks);
-    std::vector<idx_t **> elements(n_blocks);
+    if (n_blocks == 1) {
+      element_idx_t *table = nullptr;
+      create_element_adj_table<idx_t, count_t, element_idx_t>(
+          sided.n_elements[0], points->extent(1), sided.types[0],
+          sided.elements[0], &table);
+      half_face_tables[0] = manage_host_buffer<element_idx_t>(
+          sided.n_elements[0] * elem_num_sides(sided.types[0]), table);
+      return;
+    }
+
+    ensure_dual_graph(sided);
     std::vector<element_idx_t> block_base(n_blocks + 1);
     element_idx_t global_base = 0;
     for (block_idx_t b = 0; b < n_blocks; ++b) {
-      element_types[b] = blocks[b]->element_type();
-      n_elements[b] = blocks[b]->n_elements();
-      elements[b] = blocks[b]->elements()->data();
       block_base[b] = global_base;
-      global_base += static_cast<element_idx_t>(n_elements[b]);
+      global_base += static_cast<element_idx_t>(sided.n_elements[b]);
     }
     block_base[n_blocks] = global_base;
 
@@ -830,15 +868,16 @@ public:
       block_idx_t *neighbor_block = nullptr;
       create_multiblock_half_face_table_for_block<idx_t, count_t,
                                                   element_idx_t>(
-          b, n_blocks, element_types.data(), n_elements.data(), elements.data(),
+          b, n_blocks, sided.types.data(), sided.n_elements.data(),
+          sided.elements.data(),
           dual_ptr, dual_idx, dual_block, block_base.data(), &table,
           &neighbor_block);
 
-      const int nsides = elem_num_sides(element_types[b]);
+      const int nsides = elem_num_sides(sided.types[b]);
       half_face_tables[b] =
-          manage_host_buffer<element_idx_t>(n_elements[b] * nsides, table);
+          manage_host_buffer<element_idx_t>(sided.n_elements[b] * nsides, table);
       half_face_neighbor_blocks[b] = manage_host_buffer<block_idx_t>(
-          n_elements[b] * nsides, neighbor_block);
+          sided.n_elements[b] * nsides, neighbor_block);
     }
   }
 };
@@ -1063,10 +1102,11 @@ void Mesh::add_block(const std::string &name, enum ElemType element_type,
   new_block->set_name(name);
   new_block->set_element_type(element_type);
   new_block->set_elements(elements);
-  impl_->blocks.push_back(new_block);
+  add_block(new_block);
 }
 
 void Mesh::add_block(const std::shared_ptr<Block> &block) {
+  impl_->invalidate_block_caches();
   impl_->blocks.push_back(block);
 }
 
@@ -1075,6 +1115,7 @@ void Mesh::remove_block(size_t index) {
     SMESH_ERROR("Block index out of range");
   }
 
+  impl_->invalidate_block_caches();
   impl_->blocks.erase(impl_->blocks.begin() + index);
 }
 
@@ -2145,6 +2186,8 @@ int Mesh::read(const Path &path, const std::vector<std::string> &block_names) {
   impl_->nodesets.clear();
   impl_->node_mapping = nullptr;
   impl_->file_block_to_block.clear();
+  impl_->invalidate_node_indexed_caches();
+  impl_->invalidate_element_indexed_caches();
 
   if (impl_->comm->size() == 1) {
     std::vector<std::string> file_block_names;
@@ -2801,25 +2844,10 @@ SharedBuffer<block_idx_t> Mesh::node_to_element_block_number() const {
 }
 
 SharedBuffer<element_idx_t> Mesh::half_face_table() {
-  if (n_blocks() > 1) {
-    return half_face_table(0);
-  }
-
-  const block_idx_t block_id = 0;
-  element_idx_t *table{nullptr};
-  create_element_adj_table(n_elements(block_id), n_nodes(),
-                           element_type(block_id), elements(block_id)->data(),
-                           &table);
-
-  int nsxe = elem_num_sides(element_type(block_id));
-  return manage_host_buffer<element_idx_t>(n_elements(block_id) * nsxe, table);
+  return half_face_table(0);
 }
 
 SharedBuffer<element_idx_t> Mesh::half_face_table(block_idx_t block_id) {
-  if (n_blocks() == 1) {
-    return half_face_table();
-  }
-
   if (static_cast<size_t>(block_id) >= n_blocks()) {
     SMESH_ERROR("half_face_table: invalid block_id %d\n", block_id);
     return nullptr;
@@ -2848,12 +2876,6 @@ std::shared_ptr<Mesh::NodeToNodeGraph>
 Mesh::create_node_to_node_graph(const enum ElemType element_type) {
   if (is_semistructured_type(element_type)) {
     const enum ElemType want = ss_source_family(element_type);
-    if (want != HEX8 && want != TET4 && want != QUAD4) {
-      SMESH_ERROR(
-          "create_node_to_node_graph: SS family %s is not implemented\n",
-          type_to_string(want));
-      return nullptr;
-    }
     for (size_t b = 0; b < n_blocks(); ++b) {
       const enum ElemType t = this->element_type(static_cast<block_idx_t>(b));
       if (!is_semistructured_type(t) || ss_source_family(t) != want) {
@@ -2926,62 +2948,31 @@ int Mesh::initialize_node_to_node_graph() {
 
   SMESH_TRACE_SCOPE("Mesh::initialize_node_to_node_graph");
 
-  impl_->crs_graph = std::make_shared<NodeToNodeGraph>();
+  // The nodes of a micro element are coupled, not all those of its macro element.
+  if (is_semistructured_type(this->element_type(0))) {
+    impl_->crs_graph = ss_node_to_node_graph(impl_->blocks, this->n_nodes());
+    if (!impl_->crs_graph) {
+      SMESH_ERROR("node_to_node_graph: every block or none must be "
+                  "semi-structured\n");
+      return SMESH_FAILURE;
+    }
+    return SMESH_SUCCESS;
+  }
 
   count_t *rowptr{nullptr};
   idx_t *colidx{nullptr};
 
   if (impl_->blocks.size() == 1) {
-    const enum ElemType element_type = this->element_type(0);
-    if (is_semistructured_type(element_type) && is_hex_ss_family(element_type)) {
-      sshex8_crs_graph<element_idx_t, count_t, idx_t>(
-          proteus_hex_micro_elements_per_dim(element_type),
-          this->n_elements(0), this->n_nodes(), this->elements(0)->data(),
-          &rowptr, &colidx);
-
-    } else if (is_semistructured_type(element_type)) {
-      // The other semi-structured families have no micro-element graph of
-      // their own; the multi-block builder couples every node of a macro
-      // element, which is the micro graph at level 1 and a superset above.
-      ptrdiff_t n_elements = this->n_elements(0);
-      idx_t **elements = this->elements(0)->data();
-      create_multiblock_crs_graph(1, &element_type, &n_elements, &elements,
-                                  this->n_nodes(), &rowptr, &colidx);
-    } else {
-      create_crs_graph_for_elem_type(this->element_type(0), this->n_elements(0),
-                                     this->n_nodes(), this->elements(0)->data(),
-                                     &rowptr, &colidx);
-    }
+    create_crs_graph_for_elem_type(this->element_type(0), this->n_elements(0),
+                                   this->n_nodes(), this->elements(0)->data(),
+                                   &rowptr, &colidx);
   } else {
-    bool all_ss = true;
-    bool any_ss = false;
-    bool mixed_ss = false;
-    enum ElemType ss_family = INVALID;
     for (auto &block : impl_->blocks) {
-      const enum ElemType t = block->element_type();
-      if (is_semistructured_type(t)) {
-        any_ss = true;
-        const enum ElemType family = ss_source_family(t);
-        if (ss_family == INVALID) {
-          ss_family = family;
-        } else if (family != ss_family) {
-          mixed_ss = true;
-        }
-      } else {
-        all_ss = false;
+      if (is_semistructured_type(block->element_type())) {
+        SMESH_ERROR("node_to_node_graph: every block or none must be "
+                    "semi-structured\n");
+        return SMESH_FAILURE;
       }
-    }
-
-    if (any_ss && !all_ss) {
-      SMESH_ERROR("Mixed semi-structured and unstructured blocks are not "
-                  "supported for node_to_node_graph\n");
-      return SMESH_FAILURE;
-    }
-    if (all_ss && (mixed_ss || (ss_family != HEX8 && ss_family != TET4 &&
-                                ss_family != QUAD4))) {
-      SMESH_ERROR("Semistructured multi-block graph is implemented for "
-                  "homogeneous HEX/TET/QUAD only\n");
-      return SMESH_FAILURE;
     }
     // AoS to SoA
     std::vector<enum ElemType> element_types;
@@ -3030,31 +3021,27 @@ std::shared_ptr<Mesh::NodeToNodeGraph> Mesh::edge_graph() {
   count_t *rowptr{nullptr};
   idx_t *colidx{nullptr};
 
-  if (n_blocks() == 1) {
-    auto n2e = node_to_element_graph();
-    create_edge_graph_for_element_from_n2e(
-        block(0)->element_type(), block(0)->n_elements(), this->n_nodes(),
-        block(0)->elements()->data(), n2e->rowptr()->data(),
-        n2e->colidx()->data(), &rowptr, &colidx);
-  } else {
-    impl_->create_node_to_element_graph();
-    auto n2e = impl_->node_to_element_graph;
-
-    std::vector<enum ElemType> element_types(n_blocks());
-    std::vector<ptrdiff_t> n_elements_per_block(n_blocks());
-    std::vector<idx_t **> block_elements(n_blocks());
-    for (size_t b = 0; b < n_blocks(); ++b) {
-      element_types[b] = element_type(static_cast<block_idx_t>(b));
-      n_elements_per_block[b] = n_elements(static_cast<block_idx_t>(b));
-      block_elements[b] = elements(static_cast<block_idx_t>(b))->data();
-    }
-
-    create_multiblock_edge_graph_from_n2e<idx_t, count_t, element_idx_t>(
-        static_cast<block_idx_t>(n_blocks()), element_types.data(),
-        n_elements_per_block.data(), block_elements.data(), this->n_nodes(),
-        n2e->rowptr()->data(), n2e->colidx()->data(),
-        impl_->n2e_block_number->data(), &rowptr, &colidx);
+  auto n2e = node_to_element_graph();
+  auto block_number = node_to_element_block_number();
+  if (!block_number) {
+    // One block: all elements are in block 0
+    block_number = create_host_buffer<block_idx_t>(n2e->nnz());
   }
+
+  std::vector<enum ElemType> element_types(n_blocks());
+  std::vector<ptrdiff_t> n_elements_per_block(n_blocks());
+  std::vector<idx_t **> block_elements(n_blocks());
+  for (size_t b = 0; b < n_blocks(); ++b) {
+    element_types[b] = element_type(static_cast<block_idx_t>(b));
+    n_elements_per_block[b] = n_elements(static_cast<block_idx_t>(b));
+    block_elements[b] = elements(static_cast<block_idx_t>(b))->data();
+  }
+
+  create_multiblock_edge_graph_from_n2e<idx_t, count_t, element_idx_t>(
+      static_cast<block_idx_t>(n_blocks()), element_types.data(),
+      n_elements_per_block.data(), block_elements.data(), this->n_nodes(),
+      n2e->rowptr()->data(), n2e->colidx()->data(), block_number->data(),
+      &rowptr, &colidx);
 
   impl_->edge_graph = std::make_shared<Mesh::NodeToNodeGraph>(
       Buffer<count_t>::own(this->n_nodes() + 1, rowptr, free,
@@ -3065,11 +3052,56 @@ std::shared_ptr<Mesh::NodeToNodeGraph> Mesh::edge_graph() {
   return impl_->edge_graph;
 }
 
+/// The entries right of the diagonal.
+static std::shared_ptr<Mesh::NodeToNodeGraph>
+upper_triangular(const Mesh::NodeToNodeGraph &graph) {
+  const ptrdiff_t n = graph.n_nodes();
+  const count_t *const rowptr = graph.rowptr()->data();
+  const idx_t *const colidx = graph.colidx()->data();
+
+  auto upper_rowptr = create_host_buffer<count_t>(n + 1);
+  count_t *const u_rowptr = upper_rowptr->data();
+  u_rowptr[0] = 0;
+#pragma omp parallel for schedule(static)
+  for (ptrdiff_t i = 0; i < n; ++i) {
+    count_t n_right = 0;
+    for (count_t k = rowptr[i]; k < rowptr[i + 1]; ++k) {
+      n_right += colidx[k] > i;
+    }
+    u_rowptr[i + 1] = n_right;
+  }
+  for (ptrdiff_t i = 0; i < n; ++i) {
+    u_rowptr[i + 1] += u_rowptr[i];
+  }
+
+  auto upper_colidx = create_host_buffer<idx_t>(u_rowptr[n]);
+  idx_t *const u_colidx = upper_colidx->data();
+#pragma omp parallel for schedule(static)
+  for (ptrdiff_t i = 0; i < n; ++i) {
+    count_t at = u_rowptr[i];
+    for (count_t k = rowptr[i]; k < rowptr[i + 1]; ++k) {
+      if (colidx[k] > i) {
+        u_colidx[at++] = colidx[k];
+      }
+    }
+  }
+  return std::make_shared<Mesh::NodeToNodeGraph>(upper_rowptr, upper_colidx);
+}
+
 std::shared_ptr<Mesh::NodeToNodeGraph>
 Mesh::node_to_node_graph_upper_triangular() {
   if (impl_->crs_graph_upper_triangular)
     return impl_->crs_graph_upper_triangular;
   SMESH_TRACE_SCOPE("Mesh::node_to_node_graph_upper_triangular");
+
+  if (is_semistructured_type(this->element_type(0))) {
+    auto graph = node_to_node_graph();
+    if (!graph) {
+      return nullptr;
+    }
+    impl_->crs_graph_upper_triangular = upper_triangular(*graph);
+    return impl_->crs_graph_upper_triangular;
+  }
 
   count_t *rowptr{nullptr};
   idx_t *colidx{nullptr};
@@ -4577,8 +4609,9 @@ std::shared_ptr<Mesh> Mesh::create_hex8_bidomain_cube(
   const ptrdiff_t nnodes = (nx + 1) * (ny + 1) * (nz + 1);
 
   ret->set_points(create_host_buffer<geom_t>(3, nnodes));
-  auto left_elements_buffer = create_host_buffer<idx_t>(8, nelements / 2);
-  auto right_elements_buffer = create_host_buffer<idx_t>(8, nelements / 2);
+  const ptrdiff_t n_left = nx / 2 * ny * nz;
+  auto left_elements_buffer = create_host_buffer<idx_t>(8, n_left);
+  auto right_elements_buffer = create_host_buffer<idx_t>(8, nelements - n_left);
 
   auto points = ret->points()->data();
   auto left_elements = left_elements_buffer->data();
@@ -4642,9 +4675,9 @@ Mesh::create_hex_dominant_serial(const std::shared_ptr<Communicator> &comm) {
     tet_buf->data()[d][0] = tet_nodes[d];
   }
 
-  // HEX face 0 is {0,1,5,4}; wedge quad 0 is {0,1,4,3} → nodes 0,1,5,4.
+  // HEX face 0 is {0,1,5,4}; wedge quad 0 is {0,1,4,3} → nodes 1,0,4,5.
   auto wedge_buf = create_host_buffer<idx_t>(6, 1);
-  const idx_t wedge_nodes[6] = {0, 1, 10, 4, 5, 11};
+  const idx_t wedge_nodes[6] = {1, 0, 10, 5, 4, 11};
   for (int d = 0; d < 6; ++d) {
     wedge_buf->data()[d][0] = wedge_nodes[d];
   }
@@ -5015,19 +5048,19 @@ Mesh::compute_bounding_box() {
   auto d_min = min->data();
   auto d_max = max->data();
 
+  const ptrdiff_t n_nodes = this->n_nodes();
+
   for (int d = 0; d < dim; d++) {
-    d_min[d] = points[d][0];
-    d_max[d] = points[d][0];
-  }
-
-  ptrdiff_t n_nodes = this->n_nodes();
-
-#pragma omp parallel for
-  for (ptrdiff_t i = 0; i < n_nodes; i++) {
-    for (int d = 0; d < dim; d++) {
-      d_min[d] = std::min(d_min[d], points[d][i]);
-      d_max[d] = std::max(d_max[d], points[d][i]);
+    const geom_t *const x = points[d];
+    geom_t lo = std::numeric_limits<geom_t>::max();
+    geom_t hi = std::numeric_limits<geom_t>::lowest();
+#pragma omp parallel for reduction(min : lo) reduction(max : hi)
+    for (ptrdiff_t i = 0; i < n_nodes; i++) {
+      lo = std::min(lo, x[i]);
+      hi = std::max(hi, x[i]);
     }
+    d_min[d] = lo;
+    d_max[d] = hi;
   }
 
   return {min, max};
@@ -5541,8 +5574,18 @@ static bool hex8_face_owned(const block_idx_t block, const ptrdiff_t element,
   return element < static_cast<ptrdiff_t>(neighbor);
 }
 
-static bool converts_to_tet4(const enum ElemType type) {
-  return type == HEX8 || type == TET4 || type == WEDGE6 || type == PYRAMID5;
+/// Whether `convert_to` TET4 needs the elements' neighbours: hexahedra get nodes in the middle of their sides, or
+/// all elements splits that agree. A copy does not.
+static bool converts_to_tet4_with_neighbours(const Mesh &mesh) {
+  int n_tet4 = 0;
+  for (size_t b = 0; b < mesh.n_blocks(); ++b) {
+    const enum ElemType type = mesh.element_type(static_cast<block_idx_t>(b));
+    if (type != HEX8 && type != TET4 && type != WEDGE6 && type != PYRAMID5) {
+      return false;
+    }
+    n_tet4 += type == TET4;
+  }
+  return static_cast<size_t>(n_tet4) < mesh.n_blocks();
 }
 
 struct ConvertSideChild {
@@ -5553,25 +5596,22 @@ struct ConvertSideChild {
 enum ConvertSideKind {
   kConvertSideClone = 0,
   kConvertSideHex8Tet4,
-  kConvertSideWedge6Tet4,
-  kConvertSidePyramid5Tet4,
+  kConvertSideTet4Split,
   kConvertSideQuad4Tri3,
   kConvertSideUnsupported
 };
 
 static ConvertSideKind convert_side_kind(const enum ElemType from,
-                                        const enum ElemType to) {
+                                        const enum ElemType to,
+                                        const bool split) {
   if (from == to || (from == HEX8 && to == PROTEUS_HEX8)) {
     return kConvertSideClone;
   }
+  if (split && to == TET4) {
+    return kConvertSideTet4Split;
+  }
   if (from == HEX8 && to == TET4) {
     return kConvertSideHex8Tet4;
-  }
-  if (from == WEDGE6 && to == TET4) {
-    return kConvertSideWedge6Tet4;
-  }
-  if (from == PYRAMID5 && to == TET4) {
-    return kConvertSidePyramid5Tet4;
   }
   if (from == QUAD4 && to == TRI3) {
     return kConvertSideQuad4Tri3;
@@ -5579,16 +5619,14 @@ static ConvertSideKind convert_side_kind(const enum ElemType from,
   return kConvertSideUnsupported;
 }
 
-static int convert_side_factor(const ConvertSideKind kind) {
+static int convert_side_factor(const ConvertSideKind kind, const enum ElemType from, const Tet4Split *const split) {
   switch (kind) {
   case kConvertSideClone:
     return 1;
   case kConvertSideHex8Tet4:
     return 24;
-  case kConvertSideWedge6Tet4:
-    return 3;
-  case kConvertSidePyramid5Tet4:
-    return 2;
+  case kConvertSideTet4Split:
+    return tet4_split_size(from, split->centre);
   case kConvertSideQuad4Tri3:
     return 2;
   case kConvertSideUnsupported:
@@ -5610,24 +5648,9 @@ static int convert_side_children(const ConvertSideKind kind, const int lfi,
     }
     return 4;
   }
-  case kConvertSideWedge6Tet4:
-    // Depends on the prism's nodes: wedge6_tet4_side_children
+  case kConvertSideTet4Split:
+    // Depends on the element's split: tet4_split_side
     return -1;
-  case kConvertSidePyramid5Tet4: {
-    static const ConvertSideChild k_child[5][2] = {
-        {{0, 0}, {0, 0}}, {{0, 1}, {0, 0}}, {{1, 1}, {0, 0}},
-        {{1, 2}, {0, 0}}, {{0, 3}, {1, 3}},
-    };
-    static const int k_n[5] = {1, 1, 1, 1, 2};
-    if (lfi < 0 || lfi > 4) {
-      return -1;
-    }
-    const int n = k_n[lfi];
-    for (int i = 0; i < n; ++i) {
-      out[i] = k_child[lfi][i];
-    }
-    return n;
-  }
   case kConvertSideQuad4Tri3: {
     static const ConvertSideChild k_child[4] = {
         {0, 0},
@@ -5648,54 +5671,6 @@ static int convert_side_children(const ConvertSideKind kind, const int lfi,
   return -1;
 }
 
-/// The tets of prism `parent` (tets parent * 3 + 0, 1, 2) carrying its side `lfi`: the split depends on the prism's
-/// node numbers (wedge6_tet4_split_case), the tets' sides on each side for each case are tabulated once.
-static int wedge6_tet4_side_children(const idx_t *const *const wedges, const ptrdiff_t parent, const int lfi,
-                                     ConvertSideChild *const out) {
-  struct Table {
-    int n[12][5];
-    ConvertSideChild child[12][5][2];
-    Table() {
-      static const int k_wedge_side[5][4] = {
-          {0, 1, 4, 3}, {1, 2, 5, 4}, {2, 0, 3, 5}, {0, 1, 2, -1}, {3, 4, 5, -1}};
-      static const int k_tet_side[4][3] = {{0, 1, 3}, {1, 2, 3}, {0, 3, 2}, {0, 2, 1}};
-      for (int c = 0; c < 12; ++c) {
-        for (int l = 0; l < 5; ++l) {
-          n[c][l] = 0;
-          for (int t = 0; t < 3; ++t) {
-            for (int f = 0; f < 4; ++f) {
-              int on = 0;
-              for (int k = 0; k < 3; ++k) {
-                const int node = wedge6_tet4_local[c][4 * t + k_tet_side[f][k]];
-                for (int j = 0; j < 4; ++j) {
-                  on += k_wedge_side[l][j] == node;
-                }
-              }
-              if (on == 3 && n[c][l] < 2) {
-                child[c][l][n[c][l]++] = {t, f};
-              }
-            }
-          }
-        }
-      }
-    }
-  };
-  static const Table table;
-  if (lfi < 0 || lfi > 4) {
-    return -1;
-  }
-  idx_t w[6];
-  for (int k = 0; k < 6; ++k) {
-    w[k] = wedges[k][parent];
-  }
-  const int c = wedge6_tet4_split_case(w);
-  const int n = table.n[c][lfi];
-  for (int i = 0; i < n; ++i) {
-    out[i] = table.child[c][lfi][i];
-  }
-  return n == (lfi < 3 ? 2 : 1) ? n : -1;
-}
-
 static int fit_converted_element(const ptrdiff_t v, element_idx_t *const out) {
   if (v < 0) {
     return 0;
@@ -5714,23 +5689,31 @@ static int fit_converted_element(const ptrdiff_t v, element_idx_t *const out) {
 static std::shared_ptr<Sideset>
 expand_sideset_through_convert(const Mesh &src, const Mesh &dst, const std::shared_ptr<Sideset> &ss,
                                const ConvertSideKind kind, const int factor,
-                               const ptrdiff_t n_coarse) {
+                               const ptrdiff_t n_coarse,
+                               const Tet4Split *const split) {
   const ptrdiff_t n = ss->size();
   const element_idx_t *parent = ss->parent()->data();
   const i16 *lfi = ss->lfi()->data();
   ptrdiff_t n_out = 0;
   ConvertSideChild child[4];
-  const idx_t *const *const wedges =
-      kind == kConvertSideWedge6Tet4 ? src.elements(ss->block_id())->data() : nullptr;
+  const auto children = [&](const ptrdiff_t i) -> int {
+    if (kind == kConvertSideTet4Split) {
+      int out[2][2];
+      const int n_out = tet4_split_side(src.element_type(ss->block_id()), split->centre,
+                                        split->of->data()[parent[i]], lfi[i], out);
+      for (int k = 0; k < n_out; ++k) {
+        child[k] = {out[k][0], out[k][1]};
+      }
+      return n_out;
+    }
+    return convert_side_children(kind, lfi[i], child);
+  };
   for (ptrdiff_t i = 0; i < n; ++i) {
     if (parent[i] < 0 || static_cast<ptrdiff_t>(parent[i]) >= n_coarse) {
       SMESH_ERROR("convert_to: sideset parent out of range\n");
       return nullptr;
     }
-    const int n_child =
-        kind == kConvertSideWedge6Tet4
-            ? wedge6_tet4_side_children(wedges, parent[i], lfi[i], child)
-            : convert_side_children(kind, lfi[i], child);
+    const int n_child = children(i);
     if (n_child < 1) {
       SMESH_ERROR("convert_to: sideset face %d is invalid\n", (int)lfi[i]);
       return nullptr;
@@ -5745,10 +5728,7 @@ expand_sideset_through_convert(const Mesh &src, const Mesh &dst, const std::shar
   ptrdiff_t w = 0;
   const ptrdiff_t n_fine = dst.n_elements(ss->block_id());
   for (ptrdiff_t i = 0; i < n; ++i) {
-    const int n_child =
-        kind == kConvertSideWedge6Tet4
-            ? wedge6_tet4_side_children(wedges, parent[i], lfi[i], child)
-            : convert_side_children(kind, lfi[i], child);
+    const int n_child = children(i);
     for (int c = 0; c < n_child; ++c) {
       const ptrdiff_t fine =
           static_cast<ptrdiff_t>(parent[i]) * factor + child[c].off;
@@ -5776,7 +5756,8 @@ expand_sideset_through_convert(const Mesh &src, const Mesh &dst, const std::shar
 int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
                               const std::shared_ptr<Mesh> &dst,
                               const idx_t *node_old_to_new,
-                              const ptrdiff_t n_old_nodes) {
+                              const ptrdiff_t n_old_nodes,
+                              const std::vector<Tet4Split> *const splits) {
   if (!src || !dst || src.get() == dst.get()) {
     return SMESH_FAILURE;
   }
@@ -5804,8 +5785,10 @@ int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
     } else {
       const enum ElemType from = src->element_type(bid);
       const enum ElemType to = dst->element_type(bid);
-      const ConvertSideKind kind = convert_side_kind(from, to);
-      const int factor = convert_side_factor(kind);
+      const Tet4Split *const split =
+          splits && (*splits)[bid].of ? &(*splits)[bid] : nullptr;
+      const ConvertSideKind kind = convert_side_kind(from, to, split != nullptr);
+      const int factor = convert_side_factor(kind, from, split);
       if (kind == kConvertSideUnsupported || factor < 1 ||
           dst->n_elements(bid) != src->n_elements(bid) * static_cast<ptrdiff_t>(factor)) {
         SMESH_ERROR("convert_to: cannot remap sideset \"%s\" from %s to %s\n",
@@ -5816,7 +5799,7 @@ int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
       mapped = (kind == kConvertSideClone)
                    ? clone_sideset(*dst, ss)
                    : expand_sideset_through_convert(*src, *dst, ss, kind, factor,
-                                                    src->n_elements(bid));
+                                                    src->n_elements(bid), split);
     }
     if (!mapped) {
       SMESH_ERROR("convert_to: failed to copy sideset \"%s\"\n",
@@ -5842,7 +5825,7 @@ int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
     if (es->size() > 0) {
       const enum ElemType from = src->element_type(bid);
       const enum ElemType to = dst->element_type(bid);
-      if (convert_side_kind(from, to) != kConvertSideClone) {
+      if (convert_side_kind(from, to, false) != kConvertSideClone) {
         SMESH_ERROR("convert_to: cannot remap edgeset \"%s\" from %s to %s\n",
                     edgesets[i].first.c_str(), type_to_string(from),
                     type_to_string(to));
@@ -5887,11 +5870,8 @@ int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
   return SMESH_SUCCESS;
 }
 
-static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
-    const std::shared_ptr<Mesh> &mesh,
-    const std::map<std::pair<enum ElemType, enum ElemType>,
-                   std::function<void(const Mesh::Block &, Mesh::Block &)>>
-        &cmap) {
+static std::shared_ptr<Mesh>
+convert_to_tet4_serial(const std::shared_ptr<Mesh> &mesh) {
   const int sdim = mesh->spatial_dimension();
   if (sdim != 3) {
     SMESH_ERROR("HEX8→TET4 requires a 3D mesh\n");
@@ -5900,47 +5880,44 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
 
   const size_t n_blocks = mesh->n_blocks();
   const bool multi = n_blocks > 1;
-  ptrdiff_t *hex_off =
+  const bool all_hex8 = has_only_hex8(*mesh);
+  Tet4Splits splits;
+  if (!all_hex8 && create_tet4_splits(*mesh, splits) != SMESH_SUCCESS) {
+    return nullptr;
+  }
+  const int n_face_centers = all_hex8 ? 6 : 0;
+  // The first of each block's elements that get a node in the centre
+  ptrdiff_t *cell_off =
       (ptrdiff_t *)SMESH_ALLOC((n_blocks + 1) * sizeof(ptrdiff_t));
-  ptrdiff_t n_hex = 0;
+  ptrdiff_t n_cells = 0;
   for (size_t b = 0; b < n_blocks; ++b) {
-    const block_idx_t bid = static_cast<block_idx_t>(b);
-    if (mesh->element_type(bid) == HEX8) {
-      hex_off[b] = n_hex;
-      n_hex += mesh->n_elements(bid);
+    if (all_hex8 || splits[b].centre) {
+      cell_off[b] = n_cells;
+      n_cells += mesh->n_elements(static_cast<block_idx_t>(b));
     } else {
-      hex_off[b] = -1;
-      if (!converts_to_tet4(mesh->element_type(bid))) {
-        SMESH_ERROR("Conversion from %s to TET4 is not supported\n",
-                    type_to_string(mesh->element_type(bid)));
-        SMESH_FREE(hex_off);
-        return nullptr;
-      }
+      cell_off[b] = -1;
     }
   }
 
   const ptrdiff_t n_old = mesh->n_nodes();
   ptrdiff_t *face_of = nullptr;
-  if (n_hex > 0) {
-    face_of = (ptrdiff_t *)SMESH_ALLOC(static_cast<size_t>(n_hex) * 6 *
+  if (all_hex8 && n_cells > 0) {
+    face_of = (ptrdiff_t *)SMESH_ALLOC(static_cast<size_t>(n_cells) * 6 *
                                        sizeof(ptrdiff_t));
-    for (ptrdiff_t i = 0; i < n_hex * 6; ++i) {
+    for (ptrdiff_t i = 0; i < n_cells * 6; ++i) {
       face_of[i] = -1;
     }
   }
 
   std::vector<SharedBuffer<element_idx_t>> hfts(n_blocks);
   std::vector<SharedBuffer<block_idx_t>> hnbs(n_blocks);
-  for (size_t b = 0; b < n_blocks; ++b) {
+  for (size_t b = 0; all_hex8 && b < n_blocks; ++b) {
     const block_idx_t bid = static_cast<block_idx_t>(b);
-    if (mesh->element_type(bid) != HEX8) {
-      continue;
-    }
     hfts[b] = mesh->half_face_table(bid);
     if (!hfts[b]) {
       SMESH_ERROR("HEX8→TET4: half-face table missing\n");
       SMESH_FREE(face_of);
-      SMESH_FREE(hex_off);
+      SMESH_FREE(cell_off);
       return nullptr;
     }
     if (multi) {
@@ -5948,24 +5925,21 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
       if (!hnbs[b]) {
         SMESH_ERROR("HEX8→TET4: half-face neighbor block missing\n");
         SMESH_FREE(face_of);
-        SMESH_FREE(hex_off);
+        SMESH_FREE(cell_off);
         return nullptr;
       }
     }
   }
 
   ptrdiff_t n_faces = 0;
-  for (size_t b = 0; b < n_blocks; ++b) {
+  for (size_t b = 0; all_hex8 && b < n_blocks; ++b) {
     const block_idx_t bid = static_cast<block_idx_t>(b);
-    if (mesh->element_type(bid) != HEX8) {
-      continue;
-    }
     const element_idx_t *ht = hfts[b]->data();
     const block_idx_t *hn = multi ? hnbs[b]->data() : nullptr;
     const ptrdiff_t n_e = mesh->n_elements(bid);
     for (ptrdiff_t e = 0; e < n_e; ++e) {
       for (int s = 0; s < 6; ++s) {
-        const ptrdiff_t slot = (hex_off[b] + e) * 6 + s;
+        const ptrdiff_t slot = (cell_off[b] + e) * 6 + s;
         const element_idx_t neigh = ht[e * 6 + s];
         block_idx_t nb = bid;
         enum ElemType nt = HEX8;
@@ -5982,17 +5956,14 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
     }
   }
 
-  for (size_t b = 0; b < n_blocks; ++b) {
+  for (size_t b = 0; all_hex8 && b < n_blocks; ++b) {
     const block_idx_t bid = static_cast<block_idx_t>(b);
-    if (mesh->element_type(bid) != HEX8) {
-      continue;
-    }
     const element_idx_t *ht = hfts[b]->data();
     const block_idx_t *hn = multi ? hnbs[b]->data() : nullptr;
     const ptrdiff_t n_e = mesh->n_elements(bid);
     for (ptrdiff_t e = 0; e < n_e; ++e) {
       for (int s = 0; s < 6; ++s) {
-        const ptrdiff_t slot = (hex_off[b] + e) * 6 + s;
+        const ptrdiff_t slot = (cell_off[b] + e) * 6 + s;
         if (face_of[slot] >= 0) {
           continue;
         }
@@ -6009,13 +5980,13 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
           if (multi && nhn[static_cast<ptrdiff_t>(neigh) * 6 + sf] != bid) {
             continue;
           }
-          id = face_of[(hex_off[nb] + static_cast<ptrdiff_t>(neigh)) * 6 + sf];
+          id = face_of[(cell_off[nb] + static_cast<ptrdiff_t>(neigh)) * 6 + sf];
           break;
         }
         if (id < 0) {
           SMESH_ERROR("HEX8→TET4: unmatched face between hexes\n");
           SMESH_FREE(face_of);
-          SMESH_FREE(hex_off);
+          SMESH_FREE(cell_off);
           return nullptr;
         }
         face_of[slot] = id;
@@ -6023,18 +5994,18 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
     }
   }
 
-  const ptrdiff_t n_new = n_old + n_faces + n_hex;
+  const ptrdiff_t n_new = n_old + n_faces + n_cells;
   if (n_new > static_cast<ptrdiff_t>(std::numeric_limits<idx_t>::max())) {
     SMESH_ERROR("HEX8→TET4: node count exceeds idx_t\n");
     SMESH_FREE(face_of);
-    SMESH_FREE(hex_off);
+    SMESH_FREE(cell_off);
     return nullptr;
   }
 
   SharedBuffer<geom_t *> points = mesh->points();
   geom_t *const *src_p = mesh->points()->data();
   geom_t **dst_p = nullptr;
-  if (n_faces + n_hex > 0) {
+  if (n_faces + n_cells > 0) {
     points = create_host_buffer<geom_t>(sdim, static_cast<size_t>(n_new));
     dst_p = points->data();
     for (int d = 0; d < sdim; ++d) {
@@ -6042,24 +6013,24 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
                   static_cast<size_t>(n_old) * sizeof(geom_t));
     }
     const geom_t inv4 = static_cast<geom_t>(0.25);
-    const geom_t inv8 = static_cast<geom_t>(0.125);
     const idx_t face_base = static_cast<idx_t>(n_old);
     const idx_t cell_base = static_cast<idx_t>(n_old + n_faces);
     for (size_t b = 0; b < n_blocks; ++b) {
       const block_idx_t bid = static_cast<block_idx_t>(b);
-      if (mesh->element_type(bid) != HEX8) {
+      if (cell_off[b] < 0) {
         continue;
       }
-      const element_idx_t *ht = hfts[b]->data();
-      const block_idx_t *hn = multi ? hnbs[b]->data() : nullptr;
+      const int n_corners = mesh->n_nodes_per_element(bid);
+      const element_idx_t *ht = all_hex8 ? hfts[b]->data() : nullptr;
+      const block_idx_t *hn = all_hex8 && multi ? hnbs[b]->data() : nullptr;
       auto soa = mesh->elements(bid)->data();
       const ptrdiff_t n_e = mesh->n_elements(bid);
       for (ptrdiff_t e = 0; e < n_e; ++e) {
         idx_t corner[8];
-        for (int d = 0; d < 8; ++d) {
+        for (int d = 0; d < n_corners; ++d) {
           corner[d] = soa[d][e];
         }
-        for (int s = 0; s < 6; ++s) {
+        for (int s = 0; s < n_face_centers; ++s) {
           const element_idx_t neigh = ht[e * 6 + s];
           block_idx_t nb = bid;
           enum ElemType nt = HEX8;
@@ -6072,7 +6043,7 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
           }
           const idx_t id =
               face_base +
-              static_cast<idx_t>(face_of[(hex_off[b] + e) * 6 + s]);
+              static_cast<idx_t>(face_of[(cell_off[b] + e) * 6 + s]);
           const int *fn = hex8_outward_face_nodes[s];
           for (int d = 0; d < sdim; ++d) {
             geom_t acc = 0;
@@ -6083,13 +6054,13 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
           }
         }
         const idx_t cell =
-            cell_base + static_cast<idx_t>(hex_off[b] + e);
+            cell_base + static_cast<idx_t>(cell_off[b] + e);
         for (int d = 0; d < sdim; ++d) {
           geom_t acc = 0;
-          for (int k = 0; k < 8; ++k) {
+          for (int k = 0; k < n_corners; ++k) {
             acc += src_p[d][corner[k]];
           }
-          dst_p[d][cell] = acc * inv8;
+          dst_p[d][cell] = acc / n_corners;
         }
       }
     }
@@ -6104,7 +6075,7 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
     // const block_idx_t bid = static_cast<block_idx_t>(b);
     auto new_block = std::make_shared<Mesh::Block>();
     new_block->set_name(block->name());
-    if (block->element_type() == HEX8) {
+    if (all_hex8) {
       const ptrdiff_t n_e = block->n_elements();
       auto tets =
           create_host_buffer<idx_t>(4, static_cast<size_t>(n_e) * 24);
@@ -6118,9 +6089,9 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
         }
         for (int s = 0; s < 6; ++s) {
           fc[s] = face_base +
-                  static_cast<idx_t>(face_of[(hex_off[b] + e) * 6 + s]);
+                  static_cast<idx_t>(face_of[(cell_off[b] + e) * 6 + s]);
         }
-        const idx_t cell = cell_base + static_cast<idx_t>(hex_off[b] + e);
+        const idx_t cell = cell_base + static_cast<idx_t>(cell_off[b] + e);
         mesh_hex8_emit_24_tet4<idx_t>(corner, fc, cell, out, e * 24);
       }
       new_block->set_element_type(TET4);
@@ -6129,24 +6100,34 @@ static std::shared_ptr<Mesh> convert_hex8_to_quality_tet4_serial(
       new_block->set_element_type(TET4);
       new_block->set_elements(block->elements());
     } else {
-      auto it = cmap.find(std::make_pair(block->element_type(), TET4));
-      if (it == cmap.end()) {
-        SMESH_ERROR("Conversion from %s to TET4 is not supported\n",
-                    type_to_string(block->element_type()));
-        SMESH_FREE(face_of);
-        SMESH_FREE(hex_off);
-        return nullptr;
+      const enum ElemType type = block->element_type();
+      const int n_corners = block->n_nodes_per_element();
+      const ptrdiff_t n_e = block->n_elements();
+      const bool centre = splits[b].centre;
+      auto tets = create_host_buffer<idx_t>(
+          4, static_cast<size_t>(n_e) * tet4_split_size(type, centre));
+      auto soa = block->elements()->data();
+      const i16 *const split = splits[b].of->data();
+      for (ptrdiff_t e = 0; e < n_e; ++e) {
+        idx_t corner[8];
+        for (int d = 0; d < n_corners; ++d) {
+          corner[d] = soa[d][e];
+        }
+        const idx_t cell = centre ? cell_base + static_cast<idx_t>(cell_off[b] + e) : 0;
+        emit_tet4_split(type, centre, split[e], corner, cell, e, tets->data());
       }
-      it->second(*block, *new_block);
+      new_block->set_element_type(TET4);
+      new_block->set_elements(tets);
     }
     new_block->inherit_geom_map(block->geom_map());
     blocks.push_back(new_block);
   }
 
   SMESH_FREE(face_of);
-  SMESH_FREE(hex_off);
+  SMESH_FREE(cell_off);
   auto out = std::make_shared<Mesh>(mesh->comm(), blocks, points);
-  if (copy_meta_through_convert(mesh, out, nullptr, 0) != SMESH_SUCCESS) {
+  if (copy_meta_through_convert(mesh, out, nullptr, 0,
+                                all_hex8 ? nullptr : &splits) != SMESH_SUCCESS) {
     return nullptr;
   }
   return out;
@@ -6165,24 +6146,6 @@ std::shared_ptr<Mesh> convert_to(const enum ElemType element_type,
         create_host_buffer<idx_t>(8, block.n_elements() * 4));
     mesh_tet15_to_4x_hex8(block.n_elements(), block.elements()->data(),
                           new_block.elements()->data());
-  };
-
-  cmap[std::make_pair(WEDGE6, TET4)] = [](const Mesh::Block &block,
-                                          Mesh::Block &new_block) {
-    new_block.set_element_type(TET4);
-    new_block.set_elements(
-        create_host_buffer<idx_t>(4, block.n_elements() * 3));
-    mesh_wedge6_to_3x_tet4(block.n_elements(), block.elements()->data(),
-                           new_block.elements()->data());
-  };
-
-  cmap[std::make_pair(PYRAMID5, TET4)] = [](const Mesh::Block &block,
-                                            Mesh::Block &new_block) {
-    new_block.set_element_type(TET4);
-    new_block.set_elements(
-        create_host_buffer<idx_t>(4, block.n_elements() * 2));
-    mesh_pyramid5_to_2x_tet4(block.n_elements(), block.elements()->data(),
-                             new_block.elements()->data());
   };
 
   cmap[std::make_pair(QUAD4, TRI3)] = [](const Mesh::Block &block,
@@ -6286,22 +6249,13 @@ std::shared_ptr<Mesh> convert_to(const enum ElemType element_type,
   cmap[std::make_pair(PROTEUS_WEDGE2601, WEDGE6)] =
       sswedge_block_to_wedge6_block;
 
-  bool hex_to_tet = false;
-  if (element_type == TET4) {
-    for (const auto &block : mesh->blocks()) {
-      if (block && block->element_type() == HEX8) {
-        hex_to_tet = true;
-        break;
-      }
-    }
-  }
+  if (element_type == TET4 && converts_to_tet4_with_neighbours(*mesh)) {
 #ifdef SMESH_ENABLE_MPI
-  if (hex_to_tet && mesh->is_distributed()) {
-    return MeshTransformsDistributed::convert_hex8_to_quality_tet4(mesh);
-  }
+    if (mesh->is_distributed()) {
+      return MeshTransformsDistributed::convert_to_tet4(mesh);
+    }
 #endif
-  if (hex_to_tet) {
-    return convert_hex8_to_quality_tet4_serial(mesh, cmap);
+    return convert_to_tet4_serial(mesh);
   }
 
   std::vector<std::shared_ptr<Mesh::Block>> blocks;
@@ -6405,6 +6359,42 @@ std::shared_ptr<Mesh> promote_to(const enum ElemType element_type,
       cmap;
 
   cmap[std::make_pair(TET4, TET15)] = [](Mesh &mesh) -> std::shared_ptr<Mesh> {
+    if (mesh.n_blocks() > 1) {
+      // As one block, so that the nodes on the faces between blocks are shared.
+      auto all = create_host_buffer<idx_t>(4, mesh.n_elements());
+      ptrdiff_t offset = 0;
+      for (size_t b = 0; b < mesh.n_blocks(); ++b) {
+        auto block = mesh.block(b);
+        for (int k = 0; k < 4; ++k) {
+          std::copy_n(block->elements()->data()[k], block->n_elements(),
+                      all->data()[k] + offset);
+        }
+        offset += block->n_elements();
+      }
+      auto flat = promote_to(TET15, std::make_shared<Mesh>(mesh.comm(), TET4,
+                                                           all, mesh.points()));
+
+      std::vector<std::shared_ptr<Mesh::Block>> blocks;
+      offset = 0;
+      for (size_t b = 0; b < mesh.n_blocks(); ++b) {
+        auto block = mesh.block(b);
+        const ptrdiff_t n = block->n_elements();
+        auto elements = create_host_buffer<idx_t>(15, n);
+        for (int k = 0; k < 15; ++k) {
+          std::copy_n(flat->elements(0)->data()[k] + offset, n,
+                      elements->data()[k]);
+        }
+        auto new_block = std::make_shared<Mesh::Block>();
+        new_block->set_name(block->name());
+        new_block->set_element_type(TET15);
+        new_block->set_elements(elements);
+        new_block->inherit_geom_map(block->geom_map());
+        blocks.push_back(new_block);
+        offset += n;
+      }
+      return std::make_shared<Mesh>(mesh.comm(), blocks, flat->points());
+    }
+
     auto elements = create_host_buffer<idx_t>(15, mesh.n_elements(0));
     auto n2n_upper_triangular = mesh.node_to_node_graph_upper_triangular();
     auto n2n_upper_triangular_ptr = n2n_upper_triangular->rowptr()->data();
@@ -6435,7 +6425,7 @@ std::shared_ptr<Mesh> promote_to(const enum ElemType element_type,
 
   auto promote_p1 = [](const enum ElemType dst,
                        Mesh &mesh) -> std::shared_ptr<Mesh> {
-    auto n2n = mesh.node_to_node_graph_upper_triangular();
+    auto n2n = mesh.edge_graph();
     auto n2n_ptr = n2n->rowptr()->data();
     auto n2n_idx = n2n->colidx()->data();
 
@@ -6556,49 +6546,6 @@ std::shared_ptr<Mesh> promote_to(const enum ElemType element_type,
     return nullptr;
   }
 
-  if (mesh->n_blocks() == 1) {
-    return attach_sets(it->second(*mesh));
-  }
-
-  if (element_type == TET15) {
-    auto n2n_upper_triangular = mesh->node_to_node_graph_upper_triangular();
-    auto n2n_upper_triangular_ptr = n2n_upper_triangular->rowptr()->data();
-    auto n2n_upper_triangular_idx = n2n_upper_triangular->colidx()->data();
-
-    std::vector<std::shared_ptr<Mesh::Block>> blocks;
-    blocks.reserve(mesh->n_blocks());
-    SharedBuffer<geom_t *> points;
-    ptrdiff_t n_new_nodes = 0;
-
-    for (size_t b = 0; b < mesh->n_blocks(); ++b) {
-      auto block = mesh->block(static_cast<block_idx_t>(b));
-      auto hft = mesh->half_face_table(static_cast<block_idx_t>(b));
-      auto elements = create_host_buffer<idx_t>(15, block->n_elements());
-
-      mesh_tet4_to_tet15(block->n_elements(), mesh->n_nodes(),
-                         block->elements()->data(), n2n_upper_triangular_ptr,
-                         n2n_upper_triangular_idx, hft->data(),
-                         elements->data(), b == 0 ? &n_new_nodes : nullptr);
-
-      if (b == 0) {
-        points = create_host_buffer<geom_t>(3, n_new_nodes);
-        mesh_tet4_to_tet15_points(
-            block->n_elements(), mesh->n_nodes(), mesh->points()->data(),
-            n2n_upper_triangular_ptr, n2n_upper_triangular_idx,
-            elements->data(), points->data());
-      }
-
-      auto new_block = std::make_shared<Mesh::Block>();
-      new_block->set_name(block->name());
-      new_block->set_element_type(TET15);
-      new_block->inherit_geom_map(block->geom_map());
-      new_block->set_elements(elements);
-      blocks.push_back(new_block);
-    }
-
-    return attach_sets(std::make_shared<Mesh>(mesh->comm(), blocks, points));
-  }
-
   return attach_sets(it->second(*mesh));
 }
 
@@ -6655,25 +6602,32 @@ copy_sidesets_edgesets_through_refine(const std::shared_ptr<Mesh> &coarse,
   }
   const auto &ss = coarse->sidesets();
   const auto &es = coarse->edgesets();
-  for (size_t i = 0; i < ss.size(); ++i) {
+  if (ss.empty() && es.empty()) {
+    return SMESH_SUCCESS;
+  }
+  int failed = 0;
+  for (size_t i = 0; i < ss.size() && !failed; ++i) {
     auto mapped = map_sideset_through_refine(coarse, ss[i].second, fine);
     if (!mapped) {
       fprintf(stderr, "refine: failed to remap sideset \"%s\"\n",
               ss[i].first.c_str());
-      return SMESH_FAILURE;
+      failed = 1;
+      break;
     }
     fine->add_sideset(ss[i].first, mapped);
   }
-  for (size_t i = 0; i < es.size(); ++i) {
+  for (size_t i = 0; i < es.size() && !failed; ++i) {
     auto mapped = map_edgeset_through_refine(coarse, es[i].second, fine);
     if (!mapped) {
       fprintf(stderr, "refine: failed to remap edgeset \"%s\"\n",
               es[i].first.c_str());
-      return SMESH_FAILURE;
+      failed = 1;
+      break;
     }
     fine->add_edgeset(es[i].first, mapped);
   }
-  return SMESH_SUCCESS;
+  // The sides that are refused may be on some ranks only
+  return coarse->comm()->max(failed) ? SMESH_FAILURE : SMESH_SUCCESS;
 }
 
 static int copy_nodesets_through_refine(const std::shared_ptr<Mesh> &coarse,
@@ -6904,6 +6858,7 @@ std::shared_ptr<Mesh> refine(const std::shared_ptr<Mesh> &mesh,
                        mesh->points()->data(), d_hex8_points);
     out =
         std::make_shared<Mesh>(mesh->comm(), HEX8, hex8_elements, hex8_points);
+    out->block(0)->inherit_geom_map(mesh->geom_map(0));
 
   } else {
     for (int i = 0; i < levels; i++) {
@@ -6931,6 +6886,7 @@ std::shared_ptr<Mesh> refine(const std::shared_ptr<Mesh> &mesh,
 
       auto next = std::make_shared<Mesh>(out->comm(), out->element_type(0),
                                          refined_elements, refined_points);
+      next->block(0)->inherit_geom_map(out->geom_map(0));
       if (copy_nodesets_through_refine(out, next) != SMESH_SUCCESS) {
         return nullptr;
       }
@@ -7727,7 +7683,8 @@ static int filter_distributed_skin_sides(
 
 static std::shared_ptr<Sideset>
 skin_sideset_for_block(const std::shared_ptr<Mesh> &mesh,
-                       const block_idx_t block_id);
+                       const block_idx_t block_id,
+                       const std::vector<char> &covered);
 
 std::shared_ptr<Sideset> skin_sideset(const std::shared_ptr<Mesh> &mesh) {
   SMESH_TRACE_SCOPE("skin_sideset");
@@ -7754,7 +7711,7 @@ std::shared_ptr<Sideset> skin_sideset(const std::shared_ptr<Mesh> &mesh) {
       if (kept) {
         return kept;
       }
-      return skin_sideset_for_block(mesh, 0);
+      return skin_sideset_for_block(mesh, 0, {});
     }
     SMESH_ERROR("skin_sideset: %d non-empty per-block skins on a %zu-block "
                 "mesh; use skin_sidesets()\n",
@@ -7763,7 +7720,7 @@ std::shared_ptr<Sideset> skin_sideset(const std::shared_ptr<Mesh> &mesh) {
   }
 
   if (is_semistructured_type(mesh->element_type(0))) {
-    return skin_sideset_for_block(mesh, 0);
+    return skin_sideset_for_block(mesh, 0, {});
   }
 
   if (!LocalSideTable::supported(mesh->element_type(0))) {
@@ -7814,7 +7771,8 @@ std::shared_ptr<Sideset> skin_sideset(const std::shared_ptr<Mesh> &mesh) {
 
 static std::shared_ptr<Sideset>
 skin_sideset_for_block(const std::shared_ptr<Mesh> &mesh,
-                       const block_idx_t block_id) {
+                       const block_idx_t block_id,
+                       const std::vector<char> &covered) {
   auto block = mesh->block(block_id);
   if (!block) {
     return nullptr;
@@ -7849,45 +7807,31 @@ skin_sideset_for_block(const std::shared_ptr<Mesh> &mesh,
   element_idx_t *parent_element = nullptr;
   i16 *side_idx = nullptr;
 
-  if (is_semistructured_type(et)) {
-    const enum ElemType family = ss_source_family(et);
-    const int L = semistructured_level(et);
-    int corners[8];
-    int n_corners = 0;
-    if (!ss_source_family_corners(family, L, corners, &n_corners)) {
-      SMESH_ERROR("skin_sidesets: SS family %s is not supported\n",
-                  type_to_string(family));
-      return nullptr;
+  const enum ElemType family =
+      is_semistructured_type(et) ? ss_source_family(et) : et;
+  auto hft = mesh->half_face_table(block_id);
+  if (extract_sideset_from_adj_table(family, block->n_elements(), hft->data(),
+                                     &n_surf_elements, &parent_element,
+                                     &side_idx) != SMESH_SUCCESS) {
+    SMESH_ERROR("Unable to extract skin sideset for block %d\n", block_id);
+    return nullptr;
+  }
+
+  if (!covered.empty()) {
+    const int nsides = elem_num_sides(family);
+    ptrdiff_t n_kept = 0;
+    for (ptrdiff_t i = 0; i < n_surf_elements; ++i) {
+      if (!covered[parent_element[i] * nsides + side_idx[i]]) {
+        parent_element[n_kept] = parent_element[i];
+        side_idx[n_kept++] = side_idx[i];
+      }
     }
-    idx_t *corner_soa[8];
-    auto els = block->elements()->data();
-    for (int d = 0; d < n_corners; ++d) {
-      corner_soa[d] = els[corners[d]];
-    }
-    element_idx_t *adj_table = nullptr;
-    create_element_adj_table<idx_t, count_t, element_idx_t>(
-        block->n_elements(), mesh->n_nodes(), family, corner_soa, &adj_table);
-    if (extract_sideset_from_adj_table(family, block->n_elements(), adj_table,
-                                       &n_surf_elements, &parent_element,
-                                       &side_idx) != SMESH_SUCCESS) {
-      SMESH_FREE(adj_table);
-      SMESH_ERROR("Unable to extract skin sideset for SS block %d\n", block_id);
-      return nullptr;
-    }
-    SMESH_FREE(adj_table);
-  } else {
-    auto hft = mesh->half_face_table(block_id);
-    if (extract_sideset_from_adj_table(et, block->n_elements(), hft->data(),
-                                       &n_surf_elements, &parent_element,
-                                       &side_idx) != SMESH_SUCCESS) {
-      SMESH_ERROR("Unable to extract skin sideset for block %d\n", block_id);
-      return nullptr;
-    }
+    n_surf_elements = n_kept;
   }
 
 #ifdef SMESH_ENABLE_MPI
   if (mesh->comm()->size() > 1) {
-    SMESH_ASSERT(elem_num_sides(et) <= 8);
+    SMESH_ASSERT(elem_num_sides(family) <= 8);
     auto owned_map = block->element_mapping();
     auto aura_map = block->aura_element_mapping();
     filter_distributed_skin_sides(
@@ -7906,14 +7850,115 @@ skin_sideset_for_block(const std::shared_ptr<Mesh> &mesh,
       mesh->comm()->size() > 1 ? block->element_mapping() : nullptr);
 }
 
+// Per block, element and side: whether the side is inside the mesh without a
+// neighbour in the half-face table, where triangles lie on a quadrilateral.
+// Empty where no such sides can be.
+static std::vector<std::vector<char>>
+covered_sides(const std::shared_ptr<Mesh> &mesh) {
+  const size_t n_blocks = mesh->n_blocks();
+  std::vector<std::vector<char>> covered(n_blocks);
+
+  // func(block, side of the element, its number in the table, key(i, j, k)) for
+  // each side without a neighbour and with n_corners
+  const auto for_each_outer = [&](const int n_corners, const auto &func) {
+    for (size_t b = 0; b < n_blocks; ++b) {
+      const auto block = mesh->block(b);
+      const enum ElemType type = block->element_type();
+      const bool ss = is_semistructured_type(type);
+      const enum ElemType family = ss ? ss_source_family(type) : type;
+      LocalSideTable lst;
+      if (lst.fill(family) != SMESH_SUCCESS) {
+        continue;
+      }
+      int at[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+      int n_at = 0;
+      if (ss && !ss_source_family_corners(family, semistructured_level(type),
+                                          at, &n_at)) {
+        continue;
+      }
+      const int nsides = elem_num_sides(family);
+      auto elements = block->elements()->data();
+      SharedBuffer<element_idx_t> hft;
+      for (int s = 0; s < nsides; ++s) {
+        // By corners: the sides of a quadratic element have more nodes
+        const enum ElemType side = side_type(family, s);
+        const int corners = (side == TRI3 || side == TRI6)    ? 3
+                            : (side == QUAD4 || side == QUAD9) ? 4
+                                                               : 0;
+        if (corners != n_corners) {
+          continue;
+        }
+        if (!hft) {
+          hft = mesh->half_face_table(static_cast<block_idx_t>(b));
+        }
+        for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
+          if (hft->data()[e * nsides + s] == invalid_idx<element_idx_t>()) {
+            func(b, e * nsides + s, [&](const int i, const int j, const int k) {
+              TriangleKey<idx_t> key = {elements[at[lst(s, i)]][e],
+                                        elements[at[lst(s, j)]][e],
+                                        elements[at[lst(s, k)]][e]};
+              std::sort(key.begin(), key.end());
+              return key;
+            });
+          }
+        }
+      }
+    }
+  };
+
+  struct Triangle {
+    TriangleKey<idx_t> key;
+    size_t block;
+    ptrdiff_t side;
+    bool operator<(const Triangle &other) const { return key < other.key; }
+  };
+  std::vector<Triangle> triangles;
+  for_each_outer(3, [&](const size_t b, const ptrdiff_t side, const auto &key) {
+    triangles.push_back({key(0, 1, 2), b, side});
+  });
+  if (triangles.empty()) {
+    return covered;
+  }
+  std::sort(triangles.begin(), triangles.end());
+
+  const auto cover = [&](const size_t b, const ptrdiff_t side) {
+    if (covered[b].empty()) {
+      const enum ElemType type = mesh->element_type(static_cast<block_idx_t>(b));
+      const int nsides = elem_num_sides(
+          is_semistructured_type(type) ? ss_source_family(type) : type);
+      covered[b].assign(mesh->n_elements(static_cast<block_idx_t>(b)) * nsides, 0);
+    }
+    covered[b][side] = 1;
+  };
+  for_each_outer(4, [&](const size_t b, const ptrdiff_t side, const auto &key) {
+    for (int c = QUAD_CUT_02; c <= QUAD_CUT_13; ++c) {
+      int n_on_it = 0;
+      for (const auto &t : cut_quad_triangle[c]) {
+        const Triangle wanted{key(t[0], t[1], t[2]), 0, 0};
+        const auto it =
+            std::lower_bound(triangles.begin(), triangles.end(), wanted);
+        if (it != triangles.end() && it->key == wanted.key) {
+          cover(it->block, it->side);
+          ++n_on_it;
+        }
+      }
+      if (n_on_it == 2) {
+        cover(b, side);
+      }
+    }
+  });
+  return covered;
+}
+
 std::vector<std::shared_ptr<Sideset>>
 skin_sidesets(const std::shared_ptr<Mesh> &mesh) {
   SMESH_TRACE_SCOPE("skin_sidesets");
+  const auto covered = covered_sides(mesh);
   std::vector<std::shared_ptr<Sideset>> result;
   result.reserve(mesh->n_blocks());
   for (size_t b = 0; b < mesh->n_blocks(); ++b) {
     const block_idx_t bid = static_cast<block_idx_t>(b);
-    auto ss = skin_sideset_for_block(mesh, bid);
+    auto ss = skin_sideset_for_block(mesh, bid, covered[b]);
     if (!ss) {
       return {};
     }
@@ -7923,14 +7968,66 @@ skin_sidesets(const std::shared_ptr<Mesh> &mesh) {
   return result;
 }
 
+/// The sides as elements of their type. create_surface_from_sideset gives the
+/// nodes of refined triangles in lattice order; there is an element type for
+/// them at level 2 only, TRISHELL6 with its corners first.
+static std::pair<enum ElemType, std::shared_ptr<Buffer<idx_t *>>>
+sides_as_elements(const std::shared_ptr<Mesh> &mesh,
+                  const std::shared_ptr<Sideset> &sideset) {
+  auto ret = create_surface_from_sideset(mesh, sideset);
+  const enum ElemType parent = mesh->element_type(sideset->block_id());
+  if (!ret.second || !is_semistructured_type(parent) ||
+      is_semistructured_type(ret.first) || ret.first == TRISHELL3 ||
+      elem_manifold_dim(parent) != 3) {
+    return ret;
+  }
+  if (ret.first != TRISHELL6) {
+    fprintf(stderr,
+            "mesh_from_sideset: no element type for the triangles on %s\n",
+            type_to_string(parent));
+    return {INVALID, nullptr};
+  }
+
+  static constexpr int lattice[6] = {0, 2, 5, 1, 4, 3};
+  const ptrdiff_t n = ret.second->extent(1);
+  auto elements = create_host_buffer<idx_t>(6, n);
+  for (int k = 0; k < 6; ++k) {
+    std::copy_n(ret.second->data()[lattice[k]], n, elements->data()[k]);
+  }
+  return {TRISHELL6, elements};
+}
+
 #ifdef SMESH_ENABLE_MPI
 
 // FIXME: This is AI Slop code, it should be simplified and optimized
 std::shared_ptr<Mesh>
 mesh_from_sideset_parallel(const std::shared_ptr<Mesh> &mesh,
                            const std::shared_ptr<Sideset> &sideset) {
-  auto [surface_type, surface_elements] =
-      create_surface_from_sideset(mesh, sideset);
+  auto [surface_type, surface_elements] = sides_as_elements(mesh, sideset);
+
+  // One type on all ranks, before the first of them returns. A rank without
+  // sides does not know it where the element has sides of two types.
+  const int own_type = static_cast<int>(surface_type);
+  int range[3] = {surface_elements ? own_type : std::numeric_limits<int>::min(),
+                  surface_elements ? -own_type : std::numeric_limits<int>::min(),
+                  !surface_elements && sideset->size() > 0};
+  mesh->comm()->max(range, 3, SMESH_INT32);
+  if (range[2] || range[0] == std::numeric_limits<int>::min()) {
+    return nullptr;
+  }
+  if (range[0] != -range[1]) {
+    if (mesh->comm()->rank() == 0) {
+      fprintf(stderr, "mesh_from_sideset: sides of several types, %s and %s\n",
+              type_to_string(static_cast<enum ElemType>(-range[1])),
+              type_to_string(static_cast<enum ElemType>(range[0])));
+    }
+    return nullptr;
+  }
+  if (!surface_elements) {
+    surface_type = static_cast<enum ElemType>(range[0]);
+    surface_elements =
+        create_host_buffer<idx_t>(elem_num_nodes(surface_type), 0);
+  }
 
   const ptrdiff_t n_nodes = mesh->n_nodes();
   auto vol2surf = create_host_buffer<idx_t>(n_nodes);
@@ -8169,7 +8266,10 @@ mesh_from_sideset_parallel(const std::shared_ptr<Mesh> &mesh,
         static_cast<idx_t>(b_surf_node_mapping[i]);
   }
 
-  const ptrdiff_t n_parent_owned_elements = parent_dist->n_elements_owned();
+  // The elements keep the order of the sideset. The shared ones are the last of
+  // the owned ones: here all from the first with a node of another rank.
+  const ptrdiff_t n_parent_owned_elements =
+      mesh->block(sideset->block_id())->n_elements_owned();
   const auto b_parent_surface_elements = sideset->parent()->data();
   ptrdiff_t n_surf_owned_elements = 0;
   ptrdiff_t n_surf_shared_elements = 0;
@@ -8179,12 +8279,11 @@ mesh_from_sideset_parallel(const std::shared_ptr<Mesh> &mesh,
     }
 
     ++n_surf_owned_elements;
+    bool shared = n_surf_shared_elements > 0;
     for (int d = 0; d < nnxs; ++d) {
-      if (b_surface_elements[d][i] >= n_surf_owned) {
-        ++n_surf_shared_elements;
-        break;
-      }
+      shared |= b_surface_elements[d][i] >= n_surf_owned;
     }
+    n_surf_shared_elements += shared;
   }
 
   ptrdiff_t element_offset = 0;
@@ -8222,6 +8321,9 @@ mesh_from_sideset_parallel(const std::shared_ptr<Mesh> &mesh,
   surf_dist->impl_->ghosts_and_aura = surf_ghosts_and_aura;
 
   ret->impl_->distributed = surf_dist;
+  ret->block(0)->set_distributed_elements(
+      n_surf_owned_elements, n_surf_shared_elements,
+      n_surf_elements - n_surf_owned_elements, surf_element_mapping, nullptr);
   return ret;
 }
 #endif
@@ -8236,8 +8338,10 @@ mesh_from_sideset(const std::shared_ptr<Mesh> &mesh,
   }
 #endif
 
-  auto [surface_type, surface_elements] =
-      create_surface_from_sideset(mesh, sideset);
+  auto [surface_type, surface_elements] = sides_as_elements(mesh, sideset);
+  if (!surface_elements) {
+    return nullptr;
+  }
 
   const ptrdiff_t n_nodes = mesh->n_nodes();
   auto vol2surf = create_host_buffer<idx_t>(n_nodes);
@@ -8294,7 +8398,7 @@ mesh_from_sideset(const std::shared_ptr<Mesh> &mesh,
 
 std::shared_ptr<Mesh> skin(const std::shared_ptr<Mesh> &mesh) {
   auto sideset = skin_sideset(mesh);
-  return mesh_from_sideset(mesh, sideset);
+  return sideset ? mesh_from_sideset(mesh, sideset) : nullptr;
 }
 
 std::shared_ptr<Mesh> extrude(const std::shared_ptr<Mesh> &mesh,
@@ -8518,10 +8622,10 @@ Mesh::create_from_yaml(const std::shared_ptr<Communicator> &comm,
 #endif
 
 bool surface_is_closed(const std::shared_ptr<Mesh> &mesh) {
-  auto n2n = mesh->node_to_node_graph();
+  auto n2e = mesh->node_to_element_graph();
   return surface_is_closed(mesh->element_type(0), mesh->n_elements(0),
                            mesh->elements(0)->data(), mesh->n_nodes(),
-                           n2n->rowptr()->data(), n2n->colidx()->data());
+                           n2e->rowptr()->data(), n2e->colidx()->data());
 }
 
 } // namespace smesh

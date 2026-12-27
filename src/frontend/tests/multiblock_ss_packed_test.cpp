@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "smesh_adjacency.hpp"
 #include "smesh_conversion.hpp"
 #include "smesh_mesh.hpp"
 #include "smesh_packed_mesh.hpp"
@@ -259,11 +260,6 @@ static int test_mixed_to_semistructured() {
     }
     SMESH_TEST_ASSERT(!shared.empty());
 
-    std::vector<std::shared_ptr<Mesh::Block>> hex_blocks = {mixed->block(0)};
-    std::vector<std::shared_ptr<Mesh::Block>> tet_blocks = {mixed->block(1)};
-    auto hex_only = std::make_shared<Mesh>(mixed->comm(), hex_blocks, mixed->points());
-    auto tet_only = std::make_shared<Mesh>(mixed->comm(), tet_blocks, mixed->points());
-
     const ptrdiff_t n_corners = mixed->n_nodes();
     auto            hex_c     = mixed->elements(0)->data();
     auto            tet_c     = mixed->elements(1)->data();
@@ -324,13 +320,7 @@ static int test_mixed_to_semistructured() {
             }
         }
 
-        auto ss_hex = to_semistructured(L, hex_only);
-        auto ss_tet = to_semistructured(L, tet_only);
-        SMESH_TEST_ASSERT(ss_hex != nullptr);
-        SMESH_TEST_ASSERT(ss_tet != nullptr);
-        const ptrdiff_t expected =
-                ss_hex->n_nodes() + ss_tet->n_nodes() - n_corners -
-                static_cast<ptrdiff_t>(shared.size()) * static_cast<ptrdiff_t>(L - 1);
+        const ptrdiff_t expected = (2 * L + 1) * (2 * L + 1) * (2 * L + 1);
         SMESH_TEST_EQ(ss->n_nodes(), expected);
     }
 
@@ -393,6 +383,119 @@ static int test_mixed_to_semistructured() {
     SMESH_TEST_EQ(d->n_nodes(), mixed->n_nodes());
     SMESH_TEST_ASSERT(sshex_to_hex8(ss2) == nullptr);
 
+    return SMESH_TEST_SUCCESS;
+}
+
+/// Nodes at the place of another one
+static ptrdiff_t n_coincident_nodes(const Mesh &mesh) {
+    std::vector<std::array<long, 3>> at(static_cast<size_t>(mesh.n_nodes()));
+    for (ptrdiff_t i = 0; i < mesh.n_nodes(); ++i) {
+        for (int d = 0; d < 3; ++d) {
+            at[i][d] = std::lround(mesh.points()->data()[d][i] * 1e5);
+        }
+    }
+    std::sort(at.begin(), at.end());
+    return static_cast<ptrdiff_t>(at.size()) - (std::unique(at.begin(), at.end()) - at.begin());
+}
+
+/// Hexahedra, wedges and pyramids beside tetrahedra: the diagonals of the tetrahedra cut their quadrilateral
+/// sides, and refined, the two must have the same nodes there.
+static int test_quad_sides_cut_by_tets() {
+    const ptrdiff_t nx = 3, ny = 2, nz = 4;
+    auto            hextet = create_hex8_tet4_serial(nx, ny, nz);
+    const ptrdiff_t n_hex  = hextet->n_elements(0);
+    auto            hex    = hextet->elements(0)->data();
+
+    // Each hexahedron as two wedges, with their triangles on the sides normal to y
+    static const int hex_to_wedge[2][6] = {{0, 5, 1, 3, 6, 2}, {0, 4, 5, 3, 7, 6}};
+    auto             wedges             = create_host_buffer<idx_t>(6, static_cast<size_t>(2 * n_hex));
+    for (ptrdiff_t e = 0; e < n_hex; ++e) {
+        for (int w = 0; w < 2; ++w) {
+            for (int d = 0; d < 6; ++d) {
+                wedges->data()[d][2 * e + w] = hex[hex_to_wedge[w][d]][e];
+            }
+        }
+    }
+
+    // Each hexahedron as six pyramids, with their apex in its middle
+    LocalSideTable lst;
+    lst.fill(HEX8);
+    const ptrdiff_t n_corners      = hextet->n_nodes();
+    auto            pyramids       = create_host_buffer<idx_t>(5, static_cast<size_t>(6 * n_hex));
+    auto            pyramid_points = create_host_buffer<geom_t>(3, static_cast<size_t>(n_corners + n_hex));
+    for (int d = 0; d < 3; ++d) {
+        std::memcpy(pyramid_points->data()[d], hextet->points()->data()[d], static_cast<size_t>(n_corners) * sizeof(geom_t));
+    }
+    for (ptrdiff_t e = 0; e < n_hex; ++e) {
+        for (int d = 0; d < 3; ++d) {
+            geom_t middle = 0;
+            for (int k = 0; k < 8; ++k) {
+                middle += hextet->points()->data()[d][hex[k][e]] / 8;
+            }
+            pyramid_points->data()[d][n_corners + e] = middle;
+        }
+        for (int side = 0; side < 6; ++side) {
+            for (int k = 0; k < 4; ++k) {
+                pyramids->data()[k][6 * e + side] = hex[lst(side, 3 - k)][e];
+            }
+            pyramids->data()[4][6 * e + side] = static_cast<idx_t>(n_corners + e);
+        }
+    }
+
+    const auto beside_tets = [&](const char *name, const enum ElemType type, const auto &elements, const auto &points) {
+        std::vector<std::shared_ptr<Mesh::Block>> blocks = {std::make_shared<Mesh::Block>(name, type, elements), hextet->block(1)};
+        return std::make_shared<Mesh>(Communicator::self(), blocks, points);
+    };
+    const std::shared_ptr<Mesh> meshes[3] = {hextet,
+                                             beside_tets("wedge", WEDGE6, wedges, hextet->points()),
+                                             beside_tets("pyramid", PYRAMID5, pyramids, pyramid_points)};
+
+    for (const auto &straight : meshes) {
+        // Sides that are not parallelograms: the bilinear side and the two triangles are different surfaces
+        auto warped = straight->clone();
+        for (ptrdiff_t i = 0; i < warped->n_nodes(); ++i) {
+            geom_t *const *const x = warped->points()->data();
+            x[2][i] += geom_t(0.2) * x[0][i] * x[1][i];
+            x[1][i] += geom_t(0.1) * x[0][i] * x[2][i];
+        }
+        for (const auto &mesh : {straight, warped}) {
+            for (const int L : {2, 3, 4, 8}) {
+                for (const bool hierarchical : {false, true}) {
+                    if (hierarchical && L == 3) {
+                        continue;
+                    }
+                    auto ss = to_semistructured(L, mesh, hierarchical);
+                    SMESH_TEST_ASSERT(ss != nullptr);
+                    SMESH_TEST_EQ(n_coincident_nodes(*ss), ptrdiff_t(0));
+                    if (mesh->element_type(0) != PYRAMID5) {
+                        SMESH_TEST_EQ(ss->n_nodes(), (nx * L + 1) * (ny * L + 1) * (nz * L + 1));
+                    }
+
+                    // The nodes of the tetrahedra are where those have them
+                    auto tet = ss->elements(1)->data();
+                    auto x   = ss->points()->data();
+                    for (ptrdiff_t e = 0; e < ss->n_elements(1); ++e) {
+                        const idx_t c[4] = {tet[sstet4_lidx(L, 0, 0, 0)][e],
+                                            tet[sstet4_lidx(L, L, 0, 0)][e],
+                                            tet[sstet4_lidx(L, 0, L, 0)][e],
+                                            tet[sstet4_lidx(L, 0, 0, L)][e]};
+                        for (int k = 0; k <= L; ++k) {
+                            for (int j = 0; j <= L - k; ++j) {
+                                for (int i = 0; i <= L - k - j; ++i) {
+                                    for (int d = 0; d < 3; ++d) {
+                                        const double at = (double(L - i - j - k) * x[d][c[0]] + double(i) * x[d][c[1]] +
+                                                           double(j) * x[d][c[2]] + double(k) * x[d][c[3]]) /
+                                                          L;
+                                        SMESH_TEST_ASSERT(std::abs(x[d][tet[sstet4_lidx(L, i, j, k)][e]] - at) < 1e-5);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     return SMESH_TEST_SUCCESS;
 }
 
@@ -1062,6 +1165,7 @@ int main(int argc, char *argv[]) {
     SMESH_RUN_TEST(test_checkerboard_to_semistructured_hierarchical);
     SMESH_RUN_TEST(test_checkerboard_derefine);
     SMESH_RUN_TEST(test_mixed_to_semistructured);
+    SMESH_RUN_TEST(test_quad_sides_cut_by_tets);
     SMESH_RUN_TEST(test_tet4_to_semistructured);
     SMESH_RUN_TEST(test_tet4_to_semistructured_hierarchical);
     SMESH_RUN_TEST(test_tet4_derefine);

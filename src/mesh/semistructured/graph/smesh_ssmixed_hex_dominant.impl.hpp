@@ -1,12 +1,15 @@
 #ifndef SMESH_SSMIXED_HEX_DOMINANT_IMPL_HPP
 #define SMESH_SSMIXED_HEX_DOMINANT_IMPL_HPP
 
+#include "smesh_cut_quad.hpp"
 #include "smesh_sspyramid.hpp"
 #include "smesh_neighbor_buffers.hpp"
 #include "smesh_sswedge.hpp"
 
-#include <map>
+#include <algorithm>
+#include <cstdlib>
 #include <utility>
+#include <vector>
 
 namespace smesh {
 
@@ -317,6 +320,30 @@ static void hexdom_write_pyr_edges(const int                                    
     }
 }
 
+/// The nodes inside the edge from corner d1 to corner d2, or a diagonal of a side.
+template <typename idx_t>
+static void hexdom_write_edge(const enum ElemType                               family,
+                              const int                                         L,
+                              const int *const                                  lagr,
+                              int *const *const                                 coords,
+                              const int                                         d1,
+                              const int                                         d2,
+                              const idx_t                                       edge_start,
+                              const ptrdiff_t                                   e,
+                              idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT elements) {
+    int P1[3], P2[3];
+    for (int d = 0; d < 3; d++) {
+        P1[d] = coords[d][lagr[d1]];
+        P2[d] = coords[d][lagr[d2]];
+    }
+    for (int t = 1; t < L; ++t) {
+        const int xi = (P1[0] * (L - t) + P2[0] * t) / L;
+        const int yi = (P1[1] * (L - t) + P2[1] * t) / L;
+        const int zi = (P1[2] * (L - t) + P2[2] * t) / L;
+        elements[hexdom_lidx(family, L, xi, yi, zi)][e] = edge_start + (t - 1);
+    }
+}
+
 template <typename idx_t>
 static void hexdom_index_tri_face(const enum ElemType                                    family,
                                   const int                                               L,
@@ -420,14 +447,7 @@ static void hexdom_index_quad_face(const enum ElemType                          
 
 struct HexDomFaceKey {
     idx_t n[4];
-    bool  operator<(const HexDomFaceKey &o) const {
-        for (int i = 0; i < 4; ++i) {
-            if (n[i] != o.n[i]) {
-                return n[i] < o.n[i];
-            }
-        }
-        return false;
-    }
+    bool  operator==(const HexDomFaceKey &o) const { return std::equal(n, n + 4, o.n); }
 };
 
 template <typename idx_t>
@@ -459,6 +479,60 @@ static HexDomFaceKey hexdom_face_key(const idx_t *const SMESH_RESTRICT *const SM
     return key;
 }
 
+template <typename idx_t, typename geom_t>
+void ssmixed_hex_dominant_cut_points(
+        const int                                                                     L,
+        const ptrdiff_t                                                               n_blocks,
+        const enum ElemType *const                                                    block_types,
+        const ptrdiff_t *const                                                        n_elements,
+        const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT *const SMESH_RESTRICT elements,
+        const CutQuads                                                               &cut,
+        const geom_t *const SMESH_RESTRICT *const SMESH_RESTRICT                      macro_p,
+        geom_t *const SMESH_RESTRICT *const SMESH_RESTRICT                            p) {
+    static const int hex_xyz[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+    for (ptrdiff_t b = 0; b < n_blocks; ++b) {
+        const enum ElemType f      = block_types[b];
+        const int           nsides = hexdom_nsides(f);
+        const int (*const xyz)[3]  = f == HEX8 ? hex_xyz : (f == WEDGE6 ? hexdom_wedge_xyz : hexdom_pyr_ijk);
+        LocalSideTable lst;
+        lst.fill(f);
+        for (ptrdiff_t e = 0; e < n_elements[b]; e++) {
+            for (int s = 0; s < nsides; ++s) {
+                const int c = cut[b][e * nsides + s];
+                if (c == QUAD_WHOLE) {
+                    continue;
+                }
+                // The side's corners, the first and the third on the diagonal
+                int   at[4][3];
+                idx_t node[4];
+                for (int i = 0; i < 4; ++i) {
+                    const int corner = lst(s, (i + (c == QUAD_CUT_13)) % 4);
+                    for (int d = 0; d < 3; ++d) {
+                        at[i][d] = xyz[corner][d];
+                    }
+                    node[i] = elements[b][hexdom_lidx(f, L, at[i][0] * L, at[i][1] * L, at[i][2] * L)][e];
+                }
+                for (int v = 1; v < L; ++v) {
+                    for (int u = 1; u < L; ++u) {
+                        int x[3];
+                        for (int d = 0; d < 3; ++d) {
+                            x[d] = at[0][d] * L + (at[1][d] - at[0][d]) * u + (at[3][d] - at[0][d]) * v;
+                        }
+                        const idx_t  i     = elements[b][hexdom_lidx(f, L, x[0], x[1], x[2])][e];
+                        const idx_t  other = u >= v ? node[1] : node[3];
+                        const geom_t w0    = geom_t(L - std::max(u, v)) / L;
+                        const geom_t w1    = geom_t(std::abs(u - v)) / L;
+                        const geom_t w2    = geom_t(std::min(u, v)) / L;
+                        for (int d = 0; d < 3; ++d) {
+                            p[d][i] = w0 * macro_p[d][node[0]] + w1 * macro_p[d][other] + w2 * macro_p[d][node[2]];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <typename idx_t>
 int ssmixed_hex_dominant_generate_elements_blocks(
         const int                                                                     L,
@@ -468,8 +542,9 @@ int ssmixed_hex_dominant_generate_elements_blocks(
         const ptrdiff_t                                                               m_nnodes,
         const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT *const SMESH_RESTRICT m_elements,
         idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT *const SMESH_RESTRICT       elements,
-        const element_idx_t *const *const                                             /*hft*/,
-        const block_idx_t *const *const                                               /*hnbb*/,
+        const element_idx_t *const *const                                             hft,
+        const block_idx_t *const *const                                               hnbb,
+        const CutQuads                                                               &cut,
         ptrdiff_t                                                                    *n_unique_nodes_out,
         ptrdiff_t                                                                    *interior_start_out) {
     SMESH_ASSERT(L >= 1);
@@ -581,6 +656,63 @@ int ssmixed_hex_dominant_generate_elements_blocks(
         }
     }
 
+    LocalSideTable lst_hex, lst_tet, lst_wedge, lst_pyr;
+    lst_hex.fill(HEX8);
+    lst_tet.fill(TET4);
+    lst_wedge.fill(WEDGE6);
+    lst_pyr.fill(PYRAMID5);
+
+    auto family_lst    = [&](const enum ElemType f) -> LocalSideTable & {
+        if (f == HEX8) {
+            return lst_hex;
+        }
+        if (f == TET4) {
+            return lst_tet;
+        }
+        if (f == WEDGE6) {
+            return lst_wedge;
+        }
+        return lst_pyr;
+    };
+    auto family_lagr = [&](const enum ElemType f) -> int * {
+        if (f == HEX8) {
+            return hex_corners;
+        }
+        if (f == TET4) {
+            return tet_corners;
+        }
+        if (f == WEDGE6) {
+            return wedge_corners;
+        }
+        return pyr_corners;
+    };
+    auto family_coords = [&](const enum ElemType f) -> int ** {
+        if (f == HEX8) {
+            return hex_coords;
+        }
+        if (f == TET4) {
+            return tet_coords;
+        }
+        if (f == WEDGE6) {
+            return wedge_coords;
+        }
+        return pyr_coords;
+    };
+
+    /// func(block, element, side, CutQuad) for each cut side
+    const auto for_each_cut = [&](const auto &func) {
+        for (ptrdiff_t b = 0; b < n_blocks; ++b) {
+            const int nsides = hexdom_nsides(block_types[b]);
+            for (ptrdiff_t e = 0; e < n_elements[b]; e++) {
+                for (int s = 0; s < nsides; ++s) {
+                    if (cut[b][e * nsides + s] != QUAD_WHOLE) {
+                        func(b, e, s, cut[b][e * nsides + s]);
+                    }
+                }
+            }
+        }
+    };
+
     idx_t     index_base = static_cast<idx_t>(m_nnodes);
     const int nxedge     = (L > 1) ? (L - 1) : 0;
     if (nxedge) {
@@ -641,6 +773,24 @@ int ssmixed_hex_dominant_generate_elements_blocks(
                 }
             }
         }
+        for_each_cut([&](const ptrdiff_t b, const ptrdiff_t e, const int s, const int c) {
+            const enum ElemType f  = block_types[b];
+            int                 d1 = family_lst(f)(s, cut_quad_edge[c][0]);
+            int                 d2 = family_lst(f)(s, cut_quad_edge[c][1]);
+            if (m_elements[b][d1][e] > m_elements[b][d2][e]) {
+                std::swap(d1, d2);
+            }
+            // A triangle on the side has this edge, so the graph does.
+            const idx_t node1 = m_elements[b][d1][e];
+            idx_t       k     = rowptr[node1];
+            while (k < rowptr[node1 + 1] && colidx[k] != m_elements[b][d2][e]) {
+                ++k;
+            }
+            if (k == rowptr[node1 + 1]) {
+                SMESH_ERROR("ssmixed hex-dominant: a cut side without its diagonal\n");
+            }
+            hexdom_write_edge(f, L, family_lagr(f), family_coords(f), d1, d2, static_cast<idx_t>(index_base + edge_idx[k] * nxedge), e, elements[b]);
+        });
         SMESH_FREE(rowptr);
         SMESH_FREE(colidx);
         SMESH_FREE(edge_idx);
@@ -650,111 +800,91 @@ int ssmixed_hex_dominant_generate_elements_blocks(
         index_base += static_cast<idx_t>(nedges * nxedge);
     }
 
-    LocalSideTable lst_hex, lst_tet, lst_wedge, lst_pyr;
-    lst_hex.fill(HEX8);
-    lst_tet.fill(TET4);
-    lst_wedge.fill(WEDGE6);
-    lst_pyr.fill(PYRAMID5);
+    // write(block, element, side, face number) for every whole side with `corners` corners, and again for its
+    // neighbour's: the first of the two numbers it.
+    const auto number_faces = [&](const int corners, const auto &write) -> idx_t {
+        idx_t n_faces = 0;
+        for (ptrdiff_t b = 0; b < n_blocks; ++b) {
+            const int nsides = hexdom_nsides(block_types[b]);
+            for (ptrdiff_t e = 0; e < n_elements[b]; e++) {
+                for (int s = 0; s < nsides; ++s) {
+                    if (hexdom_side_nnxs(block_types[b], s) != corners || cut[b][e * nsides + s] != QUAD_WHOLE) {
+                        continue;
+                    }
+                    const element_idx_t ne     = hft[b][e * nsides + s];
+                    const bool          shared = ne != invalid_idx<element_idx_t>();
+                    const ptrdiff_t     nb     = shared ? static_cast<ptrdiff_t>(hnbb[b][e * nsides + s]) : -1;
+                    if (shared && (nb < b || (nb == b && ne < static_cast<element_idx_t>(e)))) {
+                        continue;
+                    }
+                    write(b, e, s, n_faces);
+                    if (shared) {
+                        const enum ElemType nf  = block_types[nb];
+                        const HexDomFaceKey key = hexdom_face_key(m_elements[b], family_lst(block_types[b]), e, s, corners);
+                        int                 s2  = 0;
+                        while (s2 < hexdom_nsides(nf) &&
+                               (hexdom_side_nnxs(nf, s2) != corners ||
+                                !(hexdom_face_key(m_elements[nb], family_lst(nf), ne, s2, corners) == key))) {
+                            ++s2;
+                        }
+                        if (s2 == hexdom_nsides(nf)) {
+                            SMESH_ERROR("ssmixed hex-dominant: neighbours without a common side\n");
+                        }
+                        write(nb, ne, s2, n_faces);
+                    }
+                    n_faces++;
+                }
+            }
+        }
+        return n_faces;
+    };
 
     const int nxf_tri  = sstet4_nxface(L);
     const int nxf_quad = (L > 1) ? ((L - 1) * (L - 1)) : 0;
 
-    auto family_lst    = [&](const enum ElemType f) -> LocalSideTable & {
-        if (f == HEX8) {
-            return lst_hex;
-        }
-        if (f == TET4) {
-            return lst_tet;
-        }
-        if (f == WEDGE6) {
-            return lst_wedge;
-        }
-        return lst_pyr;
-    };
-    auto family_lagr = [&](const enum ElemType f) -> int * {
-        if (f == HEX8) {
-            return hex_corners;
-        }
-        if (f == TET4) {
-            return tet_corners;
-        }
-        if (f == WEDGE6) {
-            return wedge_corners;
-        }
-        return pyr_corners;
-    };
-    auto family_coords = [&](const enum ElemType f) -> int ** {
-        if (f == HEX8) {
-            return hex_coords;
-        }
-        if (f == TET4) {
-            return tet_coords;
-        }
-        if (f == WEDGE6) {
-            return wedge_coords;
-        }
-        return pyr_coords;
-    };
-
     if (nxf_tri) {
-        std::map<HexDomFaceKey, idx_t> tri_off;
-        idx_t                          n_tri = 0;
-        for (ptrdiff_t b = 0; b < n_blocks; ++b) {
-            const enum ElemType f      = block_types[b];
-            const int           nsides = hexdom_nsides(f);
-            auto               &lst    = family_lst(f);
-            int                *lagr   = family_lagr(f);
-            int               **coords = family_coords(f);
-            for (ptrdiff_t e = 0; e < n_elements[b]; e++) {
-                for (int s = 0; s < nsides; ++s) {
-                    if (hexdom_side_nnxs(f, s) != 3) {
-                        continue;
-                    }
-                    const HexDomFaceKey key = hexdom_face_key(m_elements[b], lst, e, s, 3);
-                    auto                it  = tri_off.find(key);
-                    idx_t               off;
-                    if (it == tri_off.end()) {
-                        off            = index_base + n_tri * nxf_tri;
-                        tri_off[key]   = off;
-                        n_tri++;
-                    } else {
-                        off = it->second;
-                    }
-                    hexdom_index_tri_face(f, L, m_elements[b], lst.table, lagr, coords, off, e, s, elements[b]);
-                }
+        bool any_cut = false;
+        for_each_cut([&](const ptrdiff_t, const ptrdiff_t, const int, const int) { any_cut = true; });
+
+        // The triangles that may lie on a cut side, with their numbers
+        std::vector<std::pair<TriangleKey<idx_t>, idx_t>> on_cut;
+        const auto                                        triangle_key = [&](const ptrdiff_t b, const ptrdiff_t e, const int *const corners) {
+            TriangleKey<idx_t> key = {m_elements[b][corners[0]][e], m_elements[b][corners[1]][e], m_elements[b][corners[2]][e]};
+            std::sort(key.begin(), key.end());
+            return key;
+        };
+
+        idx_t n_tri = number_faces(3, [&](const ptrdiff_t b, const ptrdiff_t e, const int s, const idx_t face) {
+            const enum ElemType f   = block_types[b];
+            auto               &lst = family_lst(f);
+            const idx_t         off = index_base + face * nxf_tri;
+            hexdom_index_tri_face(f, L, m_elements[b], lst.table, family_lagr(f), family_coords(f), off, e, s, elements[b]);
+            if (any_cut && hft[b][e * hexdom_nsides(f) + s] == invalid_idx<element_idx_t>()) {
+                on_cut.push_back({triangle_key(b, e, &lst.table[s * LocalSideTable::MAX_NUM_NODES_PER_SIDE]), off});
             }
-        }
+        });
+        std::sort(on_cut.begin(), on_cut.end());
+
+        for_each_cut([&](const ptrdiff_t b, const ptrdiff_t e, const int s, const int c) {
+            const enum ElemType f   = block_types[b];
+            auto               &lst = family_lst(f);
+            for (const auto &t : cut_quad_triangle[c]) {
+                const int  corners[3] = {lst(s, t[0]), lst(s, t[1]), lst(s, t[2])};
+                const auto key        = triangle_key(b, e, corners);
+                const auto it         = std::lower_bound(on_cut.begin(), on_cut.end(), std::make_pair(key, idx_t(0)));
+                // One without an element behind it is on the boundary, and this side's alone.
+                const idx_t off = (it != on_cut.end() && it->first == key) ? it->second : index_base + n_tri++ * nxf_tri;
+                hexdom_index_tri_face(f, L, m_elements[b], corners, family_lagr(f), family_coords(f), off, e, 0, elements[b]);
+            }
+        });
         index_base += n_tri * nxf_tri;
     }
 
     if (nxf_quad) {
-        std::map<HexDomFaceKey, idx_t> quad_off;
-        idx_t                          n_quad = 0;
-        for (ptrdiff_t b = 0; b < n_blocks; ++b) {
-            const enum ElemType f      = block_types[b];
-            const int           nsides = hexdom_nsides(f);
-            auto               &lst    = family_lst(f);
-            int                *lagr   = family_lagr(f);
-            int               **coords = family_coords(f);
-            for (ptrdiff_t e = 0; e < n_elements[b]; e++) {
-                for (int s = 0; s < nsides; ++s) {
-                    if (hexdom_side_nnxs(f, s) != 4) {
-                        continue;
-                    }
-                    const HexDomFaceKey key = hexdom_face_key(m_elements[b], lst, e, s, 4);
-                    auto                it  = quad_off.find(key);
-                    idx_t               off;
-                    if (it == quad_off.end()) {
-                        off             = index_base + n_quad * nxf_quad;
-                        quad_off[key]   = off;
-                        n_quad++;
-                    } else {
-                        off = it->second;
-                    }
-                    hexdom_index_quad_face(f, L, m_elements[b], lst.table, lagr, coords, off, e, s, elements[b]);
-                }
-            }
-        }
+        const idx_t n_quad = number_faces(4, [&](const ptrdiff_t b, const ptrdiff_t e, const int s, const idx_t face) {
+            const enum ElemType f = block_types[b];
+            hexdom_index_quad_face(f, L, m_elements[b], family_lst(f).table, family_lagr(f), family_coords(f), index_base + face * nxf_quad, e, s, elements[b]);
+        });
         index_base += n_quad * nxf_quad;
     }
 

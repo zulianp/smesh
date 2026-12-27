@@ -78,13 +78,19 @@ bool surface_is_closed(
   switch (element_type) {
     case TRI3:
     case TRISHELL3:
+    case TRI6:
+    case TRISHELL6:
       return surface_is_closed_edges(n_elements, elems, n2e_ptr, n2e_idx,
                                      tri3_side_nodes);
     case QUAD4:
     case QUADSHELL4:
+    case QUAD9:
+    case QUADSHELL9:
       return surface_is_closed_edges(n_elements, elems, n2e_ptr, n2e_idx,
                                      quad4_side_nodes);
     default:
+      SMESH_ERROR("surface_is_closed: %s is not implemented\n",
+                  type_to_string(element_type));
       return false;
   }
 }

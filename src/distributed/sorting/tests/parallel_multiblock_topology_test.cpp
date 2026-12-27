@@ -771,16 +771,18 @@ static int test_serial_hex_dominant() {
   SMESH_TEST_ASSERT(wedge_tets != nullptr);
   SMESH_TEST_EQ(wedge_tets->n_elements(), static_cast<ptrdiff_t>(6));
   auto wt = wedge_tets->elements(0)->data();
-  SMESH_TEST_EQ(wt[0][0], static_cast<idx_t>(0));
-  SMESH_TEST_EQ(wt[0][3], static_cast<idx_t>(6));
+  for (int e = 0; e < 6; ++e) {  // those of a prism one after the other
+    for (int d = 0; d < 4; ++d) SMESH_TEST_EQ(wt[d][e] / 6, static_cast<idx_t>(e / 3));
+  }
 
   auto pyramids = create_n_pyramid5(2);
   auto pyr_tets = convert_to(TET4, pyramids);
   SMESH_TEST_ASSERT(pyr_tets != nullptr);
   SMESH_TEST_EQ(pyr_tets->n_elements(), static_cast<ptrdiff_t>(4));
   auto pt = pyr_tets->elements(0)->data();
-  SMESH_TEST_EQ(pt[0][0], static_cast<idx_t>(0));
-  SMESH_TEST_EQ(pt[0][2], static_cast<idx_t>(5));
+  for (int e = 0; e < 4; ++e) {
+    for (int d = 0; d < 4; ++d) SMESH_TEST_EQ(pt[d][e] / 5, static_cast<idx_t>(e / 2));
+  }
 
   auto ss = to_semistructured(2, mesh);
   SMESH_TEST_ASSERT(ss != nullptr);

@@ -52,32 +52,6 @@ namespace smesh {
             ptrdiff_t                                                                    *n_unique_nodes_out,
             ptrdiff_t                                                                    *interior_start_out);
 
-    template <typename idx_t, typename element_idx_t, typename count_t>
-    int sshex8_build_n2e(const int                                               L,
-                         const ptrdiff_t                                         nelements,
-                         const ptrdiff_t                                         nnodes,
-                         const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT elems,
-                         count_t                                               **out_n2eptr,
-                         element_idx_t                                         **out_elindex);
-
-    template <typename count_t, typename idx_t, typename element_idx_t>
-    int sshex8_build_crs_graph_from_n2e(const int                                               L,
-                                        const ptrdiff_t                                         nelements,
-                                        const ptrdiff_t                                         nnodes,
-                                        const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT elems,
-                                        const count_t *const SMESH_RESTRICT                     n2eptr,
-                                        const element_idx_t *const SMESH_RESTRICT               elindex,
-                                        count_t                                               **out_rowptr,
-                                        idx_t                                                 **out_colidx);
-
-    template <typename element_idx_t, typename count_t, typename idx_t>
-    int sshex8_crs_graph(const int                                              L,
-                         const ptrdiff_t                                        nelements,
-                         const ptrdiff_t                                        nnodes,
-                         const idx_t *const SMESH_RETRICT *const SMESH_RESTRICT elements,
-                         count_t                                              **out_rowptr,
-                         idx_t                                                **out_colidx);
-
     int sshex8_hierarchical_n_levels(const int L);
 
     void sshex8_hierarchical_mesh_levels(const int L, const int nlevels, int *const levels);

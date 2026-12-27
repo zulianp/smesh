@@ -7,7 +7,6 @@
 #include "smesh_adjacency.hpp"
 #include "smesh_graph.hpp"
 #include "smesh_sort.hpp"
-#include "smesh_ssquad4_graph.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -539,14 +538,15 @@ int create_multiblock_half_face_table_for_block(
     ns_blocks[b] = elem_num_sides(et);
   }
 
+  const NeighborBuffers<int> buffers(n_block_elements, global_dual_ptr + block_base[target_block], 1);
+
 #pragma omp parallel
   {
     idx_t *nodes1 = (idx_t *)SMESH_ALLOC(
         LocalSideTable::MAX_NUM_NODES_PER_SIDE * sizeof(idx_t));
     idx_t *nodes2 = (idx_t *)SMESH_ALLOC(
         LocalSideTable::MAX_NUM_NODES_PER_SIDE * sizeof(idx_t));
-    int *assigned =
-        (int *)SMESH_ALLOC(LocalSideTable::MAX_NUM_SIDES * sizeof(int));
+    int *assigned = buffers.local();
 
 #pragma omp for
     for (ptrdiff_t e = 0; e < n_block_elements; ++e) {
@@ -611,7 +611,6 @@ int create_multiblock_half_face_table_for_block(
 
     SMESH_FREE(nodes1);
     SMESH_FREE(nodes2);
-    SMESH_FREE(assigned);
   }
 
   *out_table = table;
@@ -682,10 +681,8 @@ int create_multiblock_edge_graph_from_n2e(
             }
           }
           SMESH_ASSERT(lidx != -1);
-          static int quad4_edge_connectivity[4][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}};
-          for (int d = 0; d < 2; ++d) {
-            const idx_t neighnode =
-                block_elems[quad4_edge_connectivity[lidx][d]][eidx];
+          for (int d = 1; d < 4; d += 2) {
+            const idx_t neighnode = block_elems[(lidx + d) % 4][eidx];
             if (static_cast<ptrdiff_t>(neighnode) > node) {
               SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = neighnode;
@@ -804,10 +801,8 @@ int create_multiblock_edge_graph_from_n2e(
             }
           }
           SMESH_ASSERT(lidx != -1);
-          static int quad4_edge_connectivity[4][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}};
-          for (int d = 0; d < 2; ++d) {
-            const idx_t neighnode =
-                block_elems[quad4_edge_connectivity[lidx][d]][eidx];
+          for (int d = 1; d < 4; d += 2) {
+            const idx_t neighnode = block_elems[(lidx + d) % 4][eidx];
             if (static_cast<ptrdiff_t>(neighnode) > node) {
               SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
               n2nbuff[nneighs++] = neighnode;

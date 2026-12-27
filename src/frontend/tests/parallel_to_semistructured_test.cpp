@@ -470,6 +470,7 @@ static int test_mpi_mixed_hex_tet() {
         SMESH_TEST_EQ(check_block_layout_copied(*mixed, *ss), SMESH_TEST_SUCCESS);
         SMESH_TEST_EQ(check_owned_gids_unique(*ss), SMESH_TEST_SUCCESS);
         const ptrdiff_t expect = (L == 2) ? serial_nnodes_l2 : serial_nnodes_l4;
+        SMESH_TEST_EQ(expect, (nx * L + 1) * (ny * L + 1) * (nz * L + 1));
         SMESH_TEST_EQ(ss->distributed()->n_nodes_global(), expect);
 
         const large_idx_t *cnmap = mixed->distributed()->node_mapping()->data();
@@ -695,6 +696,7 @@ static int test_mpi_mixed_hier_l4() {
     SMESH_TEST_ASSERT(ss_h != nullptr);
     SMESH_TEST_ASSERT(ss_l2 != nullptr);
     SMESH_TEST_EQ(ss_h->distributed()->n_nodes_global(), serial_nnodes);
+    SMESH_TEST_EQ(serial_nnodes, (nx * L + 1) * (ny * L + 1) * (nz * L + 1));
     SMESH_TEST_EQ(ss_h->distributed()->n_nodes_global(), ss->distributed()->n_nodes_global());
     SMESH_TEST_EQ(check_block_layout_copied(*mesh, *ss_h), SMESH_TEST_SUCCESS);
     SMESH_TEST_EQ(check_owned_gids_unique(*ss_h), SMESH_TEST_SUCCESS);

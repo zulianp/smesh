@@ -126,6 +126,11 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         n_e_fam[fam_slot(block_types[b])] += n_e[b];
     }
 
+    CutQuads cut;
+    if (find_cut_quads(*mesh, cut) != SMESH_SUCCESS) {
+        return nullptr;
+    }
+
     LocalSideTable lst[4];
     lst[0].fill(HEX8);
     lst[1].fill(TET4);
@@ -185,6 +190,9 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
             for (int s = 0; s < nsides; ++s) {
                 if (side_nnxs(f, s) == 3) {
                     n_tri_inc += (nxf_tri > 0) ? 1 : 0;
+                } else if (cut[b][e * nsides + s] != QUAD_WHOLE) {
+                    n_edge_inc += (nxedge > 0) ? 1 : 0;
+                    n_tri_inc += (nxf_tri > 0) ? 2 : 0;
                 } else {
                     n_quad_inc += (nxf_quad > 0) ? 1 : 0;
                 }
@@ -244,45 +252,63 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
                     c_ua[lc[d]] = 1;
                 }
             }
+            const auto add_edge = [&](const int d1, const int d2) {
+                edge_keys[ie * 4 + 0] = gc[d1];
+                edge_keys[ie * 4 + 1] = gc[d2];
+                edge_keys[ie * 4 + 2] = k_key_pad;
+                edge_keys[ie * 4 + 3] = k_key_pad;
+                edge_aux[ie]          = ownership_claim(from_owned, coarse_owner[lc[d1]] == rank || coarse_owner[lc[d2]] == rank, rank, size);
+                edge_loc[ie]          = lc[d1];
+                ie++;
+            };
+            const auto add_triangle = [&](const int d0, const int d1, const int d2) {
+                const int   corners[3]  = {d0, d1, d2};
+                large_idx_t fk[4]       = {k_key_pad, k_key_pad, k_key_pad, k_key_pad};
+                int         min_corner  = d0;
+                int         owns_corner = 0;
+                for (int i = 0; i < 3; ++i) {
+                    owns_corner |= coarse_owner[lc[corners[i]]] == rank;
+                    fk[i] = gc[corners[i]];
+                    if (gc[corners[i]] < gc[min_corner]) {
+                        min_corner = corners[i];
+                    }
+                }
+                sort4(fk, 3);
+                for (int i = 0; i < 4; ++i) {
+                    tri_keys[itri * 4 + i] = fk[i];
+                }
+                tri_aux[itri] = ownership_claim(from_owned, owns_corner, rank, size);
+                tri_loc[itri] = lc[min_corner];
+                itri++;
+            };
             if (nxedge > 0) {
                 for (int d1 = 0; d1 < n_macro; ++d1) {
                     for (int k = 0; k < nneigh(f, d1); ++k) {
                         const int d2 = neigh(f, d1, k);
-                        if (gc[d1] > gc[d2]) {
-                            continue;
+                        if (gc[d1] <= gc[d2]) {
+                            add_edge(d1, d2);
                         }
-                        edge_keys[ie * 4 + 0] = gc[d1];
-                        edge_keys[ie * 4 + 1] = gc[d2];
-                        edge_keys[ie * 4 + 2] = k_key_pad;
-                        edge_keys[ie * 4 + 3] = k_key_pad;
-                        edge_aux[ie]          = ownership_claim(from_owned, coarse_owner[lc[d1]] == rank || coarse_owner[lc[d2]] == rank, rank, size);
-                        edge_loc[ie]          = lc[d1];
-                        ie++;
                     }
                 }
             }
             for (int s = 0; s < nsides; ++s) {
                 const int nnxs = side_nnxs(f, s);
-                if (nnxs == 3 && nxf_tri > 0) {
-                    large_idx_t fk[4] = {k_key_pad, k_key_pad, k_key_pad, k_key_pad};
-                    idx_t       loc_min = lc[lst[fs](s, 0)];
-                    large_idx_t gmin    = gc[lst[fs](s, 0)];
-                    int         owns_corner = 0;
-                    for (int i = 0; i < 3; ++i) {
-                        owns_corner |= coarse_owner[lc[lst[fs](s, i)]] == rank;
-                        fk[i] = gc[lst[fs](s, i)];
-                        if (gc[lst[fs](s, i)] < gmin) {
-                            gmin    = gc[lst[fs](s, i)];
-                            loc_min = lc[lst[fs](s, i)];
+                const int c    = cut[b][e * nsides + s];
+                if (nnxs == 3) {
+                    if (nxf_tri > 0) {
+                        add_triangle(lst[fs](s, 0), lst[fs](s, 1), lst[fs](s, 2));
+                    }
+                } else if (c != QUAD_WHOLE) {
+                    if (nxedge > 0) {
+                        const int d1 = lst[fs](s, cut_quad_edge[c][0]);
+                        const int d2 = lst[fs](s, cut_quad_edge[c][1]);
+                        add_edge(gc[d1] <= gc[d2] ? d1 : d2, gc[d1] <= gc[d2] ? d2 : d1);
+                    }
+                    for (const auto &t : cut_quad_triangle[c]) {
+                        if (nxf_tri > 0) {
+                            add_triangle(lst[fs](s, t[0]), lst[fs](s, t[1]), lst[fs](s, t[2]));
                         }
                     }
-                    sort4(fk, 3);
-                    for (int i = 0; i < 4; ++i) {
-                        tri_keys[itri * 4 + i] = fk[i];
-                    }
-                    tri_aux[itri] = ownership_claim(from_owned, owns_corner, rank, size);
-                    tri_loc[itri] = loc_min;
-                    itri++;
                 } else if (nnxs == 4 && nxf_quad > 0) {
                     large_idx_t fk[4] = {k_key_pad, k_key_pad, k_key_pad, k_key_pad};
                     idx_t       loc_min = lc[lst[fs](s, 0)];
@@ -514,11 +540,19 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
                 }
             }
             for (int s = 0; s < nsides; ++s) {
-                if (side_nnxs(f, s) == 3 && nxf_tri > 0) {
-                    const ptrdiff_t u = tri_inc_to_uniq[itri++];
-                    if (from_owned) tri_uo[u] = 1;
-                    else tri_ua[u] = 1;
-                } else if (side_nnxs(f, s) == 4 && nxf_quad > 0) {
+                const bool is_cut = cut[b][e * nsides + s] != QUAD_WHOLE;
+                if (is_cut && nxedge > 0) {
+                    const ptrdiff_t u = edge_inc_to_uniq[ie++];
+                    if (from_owned) edge_uo[u] = 1;
+                    else edge_ua[u] = 1;
+                }
+                if ((side_nnxs(f, s) == 3 || is_cut) && nxf_tri > 0) {
+                    for (int t = 0; t < 1 + is_cut; ++t) {
+                        const ptrdiff_t u = tri_inc_to_uniq[itri++];
+                        if (from_owned) tri_uo[u] = 1;
+                        else tri_ua[u] = 1;
+                    }
+                } else if (side_nnxs(f, s) == 4 && !is_cut && nxf_quad > 0) {
                     const ptrdiff_t u = quad_inc_to_uniq[iq++];
                     if (from_owned) quad_uo[u] = 1;
                     else quad_ua[u] = 1;
@@ -532,26 +566,28 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         }
     }
 
-    ptrdiff_t n_bkt[4] = {0, 0, 0, 0};
+    LocalNodeOrder order(rank, size);
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) continue;
         const int sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        n_bkt[node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i])]++;
+        order.count(coarse_owner[i], sh, c_uo[i]);
     }
-    if (nxedge > 0) count_entity_nodes(n_edge_uniq, nxedge, edge_owner, edge_shared, edge_uo, edge_ua, rank, n_bkt);
-    if (nxf_tri > 0) count_entity_nodes(n_tri_uniq, nxf_tri, tri_owner, tri_shared, tri_uo, tri_ua, rank, n_bkt);
-    if (nxf_quad > 0) count_entity_nodes(n_quad_uniq, nxf_quad, quad_owner, quad_shared, quad_uo, quad_ua, rank, n_bkt);
+    if (nxedge > 0) count_entity_nodes(n_edge_uniq, nxedge, edge_owner, edge_shared, edge_uo, edge_ua, order);
+    if (nxf_tri > 0) count_entity_nodes(n_tri_uniq, nxf_tri, tri_owner, tri_shared, tri_uo, tri_ua, order);
+    if (nxf_quad > 0) count_entity_nodes(n_quad_uniq, nxf_quad, quad_owner, quad_shared, quad_uo, quad_ua, order);
     for (int s = 0; s < 4; ++s) {
-        if (nxvol[s] > 0) count_entity_nodes(n_e_fam[s], nxvol[s], vol_owner[s], vol_shared[s], vol_uo[s], vol_ua[s], rank, n_bkt);
+        if (nxvol[s] > 0) count_entity_nodes(n_e_fam[s], nxvol[s], vol_owner[s], vol_shared[s], vol_uo[s], vol_ua[s], order);
     }
-
-    ptrdiff_t off[5] = {0, 0, 0, 0, 0};
-    for (int k = 0; k < 4; ++k) off[k + 1] = off[k] + n_bkt[k];
-    const ptrdiff_t n_owned  = off[2];
-    const ptrdiff_t n_shared = n_bkt[1];
-    const ptrdiff_t n_ghosts = n_bkt[2];
-    const ptrdiff_t n_aura   = n_bkt[3];
-    const ptrdiff_t n_local  = off[4];
+    order.start();
+    const ptrdiff_t n_owned  = order.n_owned;
+    const ptrdiff_t n_shared = order.n_shared;
+    const ptrdiff_t n_ghosts = order.n_ghosts;
+    const ptrdiff_t n_aura   = order.n_aura;
+    const ptrdiff_t n_local  = order.n_local;
+    if (n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max()) {
+        // Ends the job: a rank returning alone would leave the others in the collectives below.
+        SMESH_ERROR("to_semistructured: local SS node count exceeds idx_t\n");
+    }
 
     auto         node_mapping = create_host_buffer<large_idx_t>((size_t)n_local);
     auto         node_owner   = create_host_buffer<int>((size_t)n_local);
@@ -572,12 +608,10 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         }
     }
 
-    ptrdiff_t cur[4] = {off[0], off[1], off[2], off[3]};
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) continue;
         const int sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        const int bk = node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i]);
-        const ptrdiff_t w = cur[bk]++;
+        const ptrdiff_t w = order.place(coarse_owner[i], sh, c_uo[i]);
         nmap[w] = coarse_nmap[i];
         nown[w] = coarse_owner[i];
         corner_ss[i] = (idx_t)w;
@@ -597,7 +631,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         } else {
             fill_flat_node_gids(n_edge_uniq, nxedge, edge_base, edge_gid, edge_node_gid);
         }
-        pack_entity_nodes(n_edge_uniq, nxedge, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, rank, cur, nmap, nown, edge_ss);
+        pack_entity_nodes(n_edge_uniq, nxedge, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, order, nmap, nown, edge_ss);
     }
     if (nxf_tri > 0) {
         if (hierarchical_ordering) {
@@ -607,7 +641,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         } else {
             fill_flat_node_gids(n_tri_uniq, nxf_tri, tri_base, tri_gid, tri_node_gid);
         }
-        pack_entity_nodes(n_tri_uniq, nxf_tri, tri_node_gid, tri_owner, tri_shared, tri_uo, tri_ua, rank, cur, nmap, nown, tri_ss);
+        pack_entity_nodes(n_tri_uniq, nxf_tri, tri_node_gid, tri_owner, tri_shared, tri_uo, tri_ua, order, nmap, nown, tri_ss);
     }
     if (nxf_quad > 0) {
         if (hierarchical_ordering) {
@@ -617,7 +651,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         } else {
             fill_flat_node_gids(n_quad_uniq, nxf_quad, quad_base, quad_gid, quad_node_gid);
         }
-        pack_entity_nodes(n_quad_uniq, nxf_quad, quad_node_gid, quad_owner, quad_shared, quad_uo, quad_ua, rank, cur, nmap, nown, quad_ss);
+        pack_entity_nodes(n_quad_uniq, nxf_quad, quad_node_gid, quad_owner, quad_shared, quad_uo, quad_ua, order, nmap, nown, quad_ss);
     }
     for (int s = 0; s < 4; ++s) {
         if (nxvol[s] <= 0) continue;
@@ -628,7 +662,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         } else {
             fill_flat_node_gids(n_e_fam[s], nxvol[s], vol_base[s], vol_gid[s], vol_node_gid[s]);
         }
-        pack_entity_nodes(n_e_fam[s], nxvol[s], vol_node_gid[s], vol_owner[s], vol_shared[s], vol_uo[s], vol_ua[s], rank, cur, nmap, nown, vol_ss[s]);
+        pack_entity_nodes(n_e_fam[s], nxvol[s], vol_node_gid[s], vol_owner[s], vol_shared[s], vol_uo[s], vol_ua[s], order, nmap, nown, vol_ss[s]);
     }
     SMESH_FREE(edge_node_gid);
     SMESH_FREE(tri_node_gid);
@@ -706,7 +740,25 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
                 }
             }
             for (int s = 0; s < nsides; ++s) {
-                if (side_nnxs(f, s) == 3 && nxf_tri > 0) {
+                const int c = cut[b][e * nsides + s];
+                if (c != QUAD_WHOLE) {
+                    if (nxedge > 0) {
+                        const int   d1     = lst[fs](s, cut_quad_edge[c][0]);
+                        const int   d2     = lst[fs](s, cut_quad_edge[c][1]);
+                        const idx_t estart = edge_ss[edge_inc_to_uniq[ie++] * nxedge];
+                        write_lin_edge(level, corners, coords, lidx, gc[d1] <= gc[d2] ? d1 : d2, gc[d1] <= gc[d2] ? d2 : d1, estart, e, out);
+                    }
+                    if (nxf_tri > 0) {
+                        LocalSideTable triangles;
+                        for (int t = 0; t < 2; ++t) {
+                            for (int i = 0; i < 3; ++i) {
+                                triangles(t, i) = lst[fs](s, cut_quad_triangle[c][t][i]);
+                            }
+                            const idx_t foff = tri_ss[tri_inc_to_uniq[itri++] * nxf_tri];
+                            write_bary_tri_face(level, gc, triangles, corners, coords, lidx, foff, e, t, out);
+                        }
+                    }
+                } else if (side_nnxs(f, s) == 3 && nxf_tri > 0) {
                     const idx_t foff = tri_ss[tri_inc_to_uniq[itri++] * nxf_tri];
                     write_bary_tri_face(level, gc, lst[fs], corners, coords, lidx, foff, e, s, out);
                 } else if (side_nnxs(f, s) == 4 && nxf_quad > 0) {
@@ -747,6 +799,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         auto ss_block = std::make_shared<Mesh::Block>();
         ss_block->set_name(coarse_block->name());
         ss_block->set_element_type(semistructured_type(f, level));
+        ss_block->inherit_geom_map(coarse_block->geom_map());
         ss_block->set_elements(ss_elems);
         ss_block->set_distributed_elements(coarse_block->n_elements_owned(),
                                            coarse_block->n_elements_shared(),
@@ -790,6 +843,13 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         else if (f == TET4) sstet4_fill_points(level, n_e[b], el, macro_p, p);
         else if (f == WEDGE6) sswedge_fill_points(level, n_e[b], el, macro_p, p);
         else sspyramid_fill_points(level, n_e[b], el, macro_p, p);
+    }
+    {
+        std::vector<idx_t **> ss_soa((size_t)n_blocks);
+        for (ptrdiff_t b = 0; b < n_blocks; ++b) {
+            ss_soa[(size_t)b] = ss_blocks[(size_t)b]->elements()->data();
+        }
+        ssmixed_hex_dominant_cut_points(level, n_blocks, block_types, n_e, ss_soa.data(), cut, macro_p, p);
     }
 
     for (int d = 0; d < 3; ++d) {

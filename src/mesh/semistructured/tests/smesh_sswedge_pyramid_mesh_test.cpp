@@ -1,3 +1,6 @@
+#include <array>
+#include <algorithm>
+#include <cmath>
 #include <set>
 #include <tuple>
 #include <vector>
@@ -260,6 +263,59 @@ static int test_sspyramid_explode_l2() {
     return SMESH_TEST_SUCCESS;
 }
 
+/// The children fill the macro pyramid: their volumes are positive, and sum up to its volume.
+static int test_sspyramid_explode_volumes() {
+    for (const int L : {1, 2, 3, 4, 6}) {
+        const int nxe   = sspyramid_nxe(L);
+        const int n_pyr = sspyramid_n_pyr(L);
+        const int n_tet = sspyramid_n_tet(L);
+        auto      ss    = smesh::create_host_buffer<int>(nxe, 1);
+        auto      pyr   = smesh::create_host_buffer<int>(5, n_pyr);
+        auto      tet   = smesh::create_host_buffer<int>(4, std::max(n_tet, 1));
+
+        // The base is the unit square, the apex is at (0.5, 0.5, 1)
+        std::vector<std::array<double, 3>> x(nxe);
+        for (int k = 0; k <= L; ++k) {
+            for (int j = 0; j <= L - k; ++j) {
+                for (int i = 0; i <= L - k; ++i) {
+                    x[sspyramid_lidx(L, i, j, k)] = {(i + 0.5 * k) / L, (j + 0.5 * k) / L, double(k) / L};
+                }
+            }
+        }
+        for (int r = 0; r < nxe; ++r) {
+            ss->data()[r][0] = r;
+        }
+        SMESH_TEST_ASSERT(sspyramid_to_pyramid5_and_tet4(L, 1, ss->data(), pyr->data(), tet->data()) == SMESH_SUCCESS);
+
+        const auto volume = [&x](const int a, const int b, const int c, const int d) {
+            double e[3][3];
+            for (int k = 0; k < 3; ++k) {
+                e[0][k] = x[b][k] - x[a][k];
+                e[1][k] = x[c][k] - x[a][k];
+                e[2][k] = x[d][k] - x[a][k];
+            }
+            return (e[0][0] * (e[1][1] * e[2][2] - e[1][2] * e[2][1]) - e[0][1] * (e[1][0] * e[2][2] - e[1][2] * e[2][0]) +
+                    e[0][2] * (e[1][0] * e[2][1] - e[1][1] * e[2][0])) /
+                   6;
+        };
+        double sum = 0;
+        for (int c = 0; c < n_pyr; ++c) {
+            const auto   p = pyr->data();
+            const double v = volume(p[0][c], p[1][c], p[2][c], p[4][c]) + volume(p[0][c], p[2][c], p[3][c], p[4][c]);
+            SMESH_TEST_ASSERT(v > 1e-12);
+            sum += v;
+        }
+        for (int c = 0; c < n_tet; ++c) {
+            const auto   t = tet->data();
+            const double v = volume(t[0][c], t[1][c], t[2][c], t[3][c]);
+            SMESH_TEST_ASSERT(v > 1e-12);
+            sum += v;
+        }
+        SMESH_TEST_ASSERT(std::abs(sum - 1. / 3) < 1e-12);
+    }
+    return SMESH_TEST_SUCCESS;
+}
+
 /// L=1 identity: single pyramid, zero tets, corners identical to macro corners.
 static int test_sspyramid_explode_l1_identity() {
     const int L  = 1;
@@ -310,6 +366,7 @@ int main(int argc, char *argv[]) {
     SMESH_RUN_TEST(test_sspyramid_two_shared_base);
     SMESH_RUN_TEST(test_sswedge_to_standard_wedge6);
     SMESH_RUN_TEST(test_sspyramid_n_pyr_n_tet_counts);
+    SMESH_RUN_TEST(test_sspyramid_explode_volumes);
     SMESH_RUN_TEST(test_sspyramid_explode_l2);
     SMESH_RUN_TEST(test_sspyramid_explode_l1_identity);
     SMESH_UNIT_TEST_FINALIZE();

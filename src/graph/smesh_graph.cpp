@@ -45,12 +45,7 @@
       const T *const SMESH_RESTRICT *const SMESH_RESTRICT, T **, T **);        \
   template int create_crs_graph_upper_triangular_from_element<T, T>(           \
       ptrdiff_t, ptrdiff_t, int,                                               \
-      const T *const SMESH_RESTRICT *const SMESH_RESTRICT, T **, T **);        \
-  template int create_edge_graph_for_element_from_n2e<T, T>(                   \
-      enum ElemType, ptrdiff_t, ptrdiff_t,                                     \
-      const T *const SMESH_RESTRICT *const SMESH_RESTRICT,                     \
-      const T *const SMESH_RESTRICT n2eptr,                                    \
-      const element_idx_t *const SMESH_RESTRICT elindex, T **, T **);
+      const T *const SMESH_RESTRICT *const SMESH_RESTRICT, T **, T **);
 
 namespace smesh {
 SMESH_EXPLICIT_INSTANTIATE_CRS_GRAPH(i32);

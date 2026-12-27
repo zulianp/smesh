@@ -154,6 +154,11 @@ std::shared_ptr<Mesh> Mesh::create_hex_dominant_cylinder(const std::shared_ptr<C
         return nullptr;
     }
 
+    if (comm && comm->size() > 1) {
+        SMESH_ERROR("create_hex_dominant_cylinder: one rank only; write the mesh and read it on %d\n", comm->size());
+        return nullptr;
+    }
+
     const ptrdiff_t n_core = cylinder_n_core(ntheta);
     const ptrdiff_t n_inner_side = n_core + 1;
     const ptrdiff_t n_arc_side   = ntheta / 4 + 1;

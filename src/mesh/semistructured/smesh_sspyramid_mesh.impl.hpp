@@ -68,7 +68,7 @@ int sspyramid_fill_points(const int                                             
 ///     Horizontal neighbor (i, j) vs (i+1, j): shared base edge (i+1,j,k)-(i+1,j+1,k)
 ///       apexes at (i,j,k+1) and (i+1,j,k+1) → tet: (i+1,j,k),(i+1,j+1,k),(i,j,k+1),(i+1,j,k+1)
 ///     Vertical neighbor (i, j) vs (i, j+1): shared base edge (i,j+1,k)-(i+1,j+1,k)
-///       apexes at (i,j,k+1) and (i,j+1,k+1) → tet: (i,j+1,k),(i+1,j+1,k),(i,j,k+1),(i,j+1,k+1)
+///       apexes at (i,j,k+1) and (i,j+1,k+1) → tet: (i+1,j+1,k),(i,j+1,k),(i,j,k+1),(i,j+1,k+1)
 ///
 /// Winding convention: PYRAMID5 base is listed CCW viewed from below (away from apex);
 ///   for upward pyramids apex is above (+k), so base is at layer k (bottom).
@@ -180,8 +180,9 @@ int sspyramid_to_pyramid5_and_tet4(const int                                    
 
                 SMESH_ASSERT(lt < n_tet);
                 for (ptrdiff_t e = 0; e < nelements; ++e) {
-                    tet4_elements[0][e * n_tet + lt] = elements[b0][e];
-                    tet4_elements[1][e * n_tet + lt] = elements[b1][e];
+                    // b1 before b0: the seam's mirror image of the one above
+                    tet4_elements[0][e * n_tet + lt] = elements[b1][e];
+                    tet4_elements[1][e * n_tet + lt] = elements[b0][e];
                     tet4_elements[2][e * n_tet + lt] = elements[bp0][e];
                     tet4_elements[3][e * n_tet + lt] = elements[bp1][e];
                 }

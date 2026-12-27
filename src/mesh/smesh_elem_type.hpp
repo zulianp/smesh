@@ -102,7 +102,8 @@ namespace smesh {
     };
 
     /// True if \c type is in the semistructured range (\c type >= SEMISTRUCTURED_ELEMENT), including PROTEUS_HEX8.
-    inline bool is_semistructured_type(const enum ElemType type) { return type >= SEMISTRUCTURED_ELEMENT; }
+    /// BEAM2 has a number of that range and is none.
+    inline bool is_semistructured_type(const enum ElemType type) { return type >= SEMISTRUCTURED_ELEMENT && type != BEAM2; }
 
     inline enum ElemType type_from_string(const char *str) {
         if (!strcmp(str, "NODE1")) return NODE1;
@@ -113,7 +114,10 @@ namespace smesh {
         if (!strcmp(str, "TRI3")) return TRI3;
         if (!strcmp(str, "TRI6")) return TRI6;
         if (!strcmp(str, "TRI10")) return TRI10;
+        if (!strcmp(str, "BEAM2")) return BEAM2;
         if (!strcmp(str, "TRISHELL3")) return TRISHELL3;
+        if (!strcmp(str, "TRISHELL6")) return TRISHELL6;
+        if (!strcmp(str, "TRISHELL10")) return TRISHELL10;
         if (!strcmp(str, "PYRAMID5")) return PYRAMID5;
         if (!strcmp(str, "WEDGE6")) return WEDGE6;
         if (!strcmp(str, "QUAD4")) return QUAD4;
@@ -125,6 +129,7 @@ namespace smesh {
         if (!strcmp(str, "TET10")) return TET10;
         if (!strcmp(str, "TET20")) return TET20;
         if (!strcmp(str, "MACRO_TRI3")) return MACRO_TRI3;
+        if (!strcmp(str, "MACRO_TRISHELL3")) return MACRO_TRISHELL3;
         if (!strcmp(str, "MACRO_TET4")) return MACRO_TET4;
         if (!strcmp(str, "HEX8")) return HEX8;
         if (!strcmp(str, "HEX27")) return HEX27;
@@ -222,6 +227,8 @@ namespace smesh {
                 return "TRI6";
             case TRISHELL6:
                 return "TRISHELL6";
+            case TRISHELL10:
+                return "TRISHELL10";
             case TRI10:
                 return "TRI10";
             case MACRO_TRI3:
@@ -374,6 +381,7 @@ namespace smesh {
             case QUADSHELL9:
                 return EDGE3;
             case TRI6:
+            case TRISHELL6:
                 return EDGE3;
             case TET4:
                 return TRI3;
@@ -389,6 +397,15 @@ namespace smesh {
             case TRISHELL3:
                 return BEAM2;
             case QUADSHELL4:
+            case PROTEUS_QUADSHELL4:
+            case PROTEUS_QUADSHELL9:
+            case PROTEUS_QUADSHELL16:
+            case PROTEUS_QUADSHELL25:
+            case PROTEUS_QUADSHELL36:
+            case PROTEUS_QUADSHELL49:
+            case PROTEUS_QUADSHELL64:
+            case PROTEUS_QUADSHELL81:
+            case PROTEUS_QUADSHELL289:
                 return BEAM2;
             case MACRO_TET4:
                 return MACRO_TRI3;
@@ -893,87 +910,41 @@ namespace smesh {
         }
     }
 
+    inline enum ElemType ss_source_family(const enum ElemType type);
+
     inline int elem_manifold_dim(const enum ElemType type) {
-        switch (type) {
+        switch (ss_source_family(type)) {
             case NIL:
+            case NODE1:
                 return 0;
+            case BEAM2:
             case EDGE2:
-            case EDGESHELL2:
             case EDGE3:
+            case EDGESHELL2:
             case EDGESHELL3:
                 return 1;
             case TRI3:
-                return 2;
+            case TRI6:
+            case TRI10:
+            case TRISHELL3:
+            case TRISHELL6:
+            case TRISHELL10:
+            case MACRO_TRI3:
+            case MACRO_TRISHELL3:
             case QUAD4:
-                return 2;
             case QUAD9:
-                return 2;
             case QUADSHELL4:
-                return 2;
             case QUADSHELL9:
                 return 2;
             case TET4:
-                return 3;
-            case PYRAMID5:
-                return 3;
-            case WEDGE6:
-                return 3;
-            case TRI6:
-                return 2;
-            case MACRO_TRI3:
-                return 2;
-            case MACRO_TET4:
-                return 3;
-            case HEX8:
-                return 3;
-            case HEX27:
-                return 3;
             case TET10:
-                return 3;
             case TET15:
-                return 3;
             case TET20:
-                return 3;
-            case PROTEUS_HEX8:
-                return 3;
-            case PROTEUS_HEX27:
-                return 3;
-            case PROTEUS_HEX64:
-                return 3;
-            case PROTEUS_HEX125:
-                return 3;
-            case PROTEUS_HEX4913:
-                return 3;
-            case PROTEUS_QUAD289:
-                return 2;
-            case PROTEUS_TET4:
-            case PROTEUS_TET10:
-            case PROTEUS_TET20:
-            case PROTEUS_TET35:
-            case PROTEUS_TET56:
-            case PROTEUS_TET84:
-            case PROTEUS_TET120:
-            case PROTEUS_TET165:
-            case PROTEUS_TET969:
-                return 3;
-            case PROTEUS_WEDGE6:
-            case PROTEUS_WEDGE18:
-            case PROTEUS_WEDGE40:
-            case PROTEUS_WEDGE75:
-            case PROTEUS_WEDGE126:
-            case PROTEUS_WEDGE196:
-            case PROTEUS_WEDGE288:
-            case PROTEUS_WEDGE405:
-            case PROTEUS_WEDGE2601:
-            case PROTEUS_PYRAMID5:
-            case PROTEUS_PYRAMID14:
-            case PROTEUS_PYRAMID30:
-            case PROTEUS_PYRAMID55:
-            case PROTEUS_PYRAMID91:
-            case PROTEUS_PYRAMID140:
-            case PROTEUS_PYRAMID204:
-            case PROTEUS_PYRAMID285:
-            case PROTEUS_PYRAMID1785:
+            case MACRO_TET4:
+            case HEX8:
+            case HEX27:
+            case PYRAMID5:
+            case WEDGE6:
                 return 3;
             default: {
                 SMESH_ERROR("No manifold dimension found for type: %s\n", type_to_string(type));

@@ -10,7 +10,6 @@
 #include "smesh_sort.hpp"
 
 #include "smesh_refine.hpp"
-#include "smesh_ssquad4_graph.hpp"
 
 #include <math.h>
 #include <stdio.h>
@@ -814,32 +813,6 @@ int sorted_coo_to_crs(const count_t nnz,
   return SMESH_SUCCESS;
 }
 
-template <typename idx_t, typename count_t>
-int create_edge_graph_for_element_from_n2e(
-    const enum ElemType element_type, const ptrdiff_t nelements,
-    const ptrdiff_t nnodes,
-    const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT elems,
-    const count_t *const SMESH_RESTRICT n2eptr,
-    const element_idx_t *const SMESH_RESTRICT elindex, count_t **out_rowptr,
-    idx_t **out_colidx) {
-
-  if (element_type == TET4 || element_type == TRI3 ||
-      element_type == TRISHELL3) {
-    return create_crs_graph_upper_triangular_from_n2e<idx_t, count_t>(
-        nelements, nnodes, elem_num_nodes(element_type), elems, n2eptr, elindex,
-        out_rowptr, out_colidx);
-  }
-
-  if (element_type == QUAD4 || element_type == QUADSHELL4) {
-    return quad4_build_edge_graph_from_n2e<idx_t, count_t, element_idx_t>(
-        nelements, nnodes, elems, n2eptr, elindex, out_rowptr, out_colidx);
-  }
-
-  SMESH_ERROR("create_edge_graph_for_element: unsupported element type: %s",
-              type_to_string(element_type));
-
-  return SMESH_FAILURE;
-}
 } // namespace smesh
 
 #endif // SMESH_GRAPH_IMPL_HPP

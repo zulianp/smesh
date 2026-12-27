@@ -153,10 +153,10 @@ int test_semistructured() {
         for (const int nxe : m.second) n_nodes += N_ELEMENTS * (nxe - 1);
         SMESH_TEST_EQ(ss->n_nodes(), n_nodes);
 
-        // The matrix graph couples the nodes of a micro hexahedron, of the whole macro element otherwise.
-        if (m.first.size() > 1) continue;
-        const int coupled = m.first[0] == HEX8 ? 8 : m.second[0];
-        SMESH_TEST_EQ(static_cast<ptrdiff_t>(ss->node_to_node_graph()->rowptr()->data()[1]), 1 + N_ELEMENTS * (coupled - 1));
+        // The matrix graph couples the nodes of a micro element: at a corner there is one, of the same shape.
+        ptrdiff_t coupled = 1;
+        for (const auto type : m.first) coupled += N_ELEMENTS * (elem_num_nodes(type) - 1);
+        SMESH_TEST_EQ(static_cast<ptrdiff_t>(ss->node_to_node_graph()->rowptr()->data()[1]), coupled);
     }
     return SMESH_TEST_SUCCESS;
 }

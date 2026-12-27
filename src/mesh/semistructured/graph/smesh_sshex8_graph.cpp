@@ -50,14 +50,6 @@ namespace smesh {
                                                        ptrdiff_t *);                                       \
     template ptrdiff_t nxe_max_node_id<IDX_T>(const ptrdiff_t, const int, IDX_T **const SMESH_RESTRICT)
 
-#define SMESH_EXPLICIT_INSTANTIATE_SSHEX8_GRAPH(IDX_T, ELEM_IDX_T, COUNT_T)                                            \
-    template int sshex8_crs_graph<ELEM_IDX_T, COUNT_T, IDX_T>(const int,                                               \
-                                                              const ptrdiff_t,                                         \
-                                                              const ptrdiff_t,                                         \
-                                                              const IDX_T *const SMESH_RESTRICT *const SMESH_RESTRICT, \
-                                                              COUNT_T **,                                              \
-                                                              IDX_T **)
-
 #define SMESH_EXPLICIT_INSTANTIATE_SSHEX8_SIDESET(IDX_T, ELEM_IDX_T)                                                             \
     template int sshex8_extract_surface_from_sideset<IDX_T, ELEM_IDX_T>(const int,                                               \
                                                                         const IDX_T *const SMESH_RESTRICT *const SMESH_RESTRICT, \
@@ -75,14 +67,10 @@ namespace smesh {
 
     SMESH_EXPLICIT_INSTANTIATE_SSHEX8_SINGLE(i32);
     SMESH_EXPLICIT_INSTANTIATE_SSHEX8_SINGLE(i64);
-    SMESH_EXPLICIT_INSTANTIATE_SSHEX8_GRAPH(i32, i32, i32);
-    SMESH_EXPLICIT_INSTANTIATE_SSHEX8_GRAPH(i64, i32, i32);
-    SMESH_EXPLICIT_INSTANTIATE_SSHEX8_GRAPH(i64, i64, i64);
     SMESH_EXPLICIT_INSTANTIATE_SSHEX8_SIDESET(i32, i32);
     SMESH_EXPLICIT_INSTANTIATE_SSHEX8_SIDESET(i64, i64);
 
 #undef SMESH_EXPLICIT_INSTANTIATE_SSHEX8_SIDESET
-#undef SMESH_EXPLICIT_INSTANTIATE_SSHEX8_GRAPH
 #undef SMESH_EXPLICIT_INSTANTIATE_SSHEX8_SINGLE
 
 }  // namespace smesh

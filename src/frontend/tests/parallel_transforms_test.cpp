@@ -1,14 +1,20 @@
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "smesh_adjacency.hpp"
+#include "smesh_cut_quad.hpp"
 #include "smesh_edgeset.hpp"
 #include "smesh_mesh.hpp"
 #include "smesh_nodeset.hpp"
@@ -1642,14 +1648,16 @@ static int test_mpi_mesh_edgeset_nodeset_io() {
 }
 
 #ifdef SMESH_ENABLE_MPI
-/// Nodes a rank owns without all their elements (its rows of an operator would miss some), and elements
-/// said not to be shared with a node of another rank; summed over the ranks.
+/// Nodes a rank owns without all their elements (its rows of an operator would miss some), elements
+/// said not to be shared with a node of another rank, and nodes of other ranks that are not among the ghosts
+/// though an own element has them, or are without one; summed over the ranks.
 static ptrdiff_t count_incomplete_nodes(const Mesh &mesh) {
     auto               dist    = mesh.distributed();
     const ptrdiff_t    n_owned = dist->n_nodes_owned();
     const large_idx_t *map     = dist->node_mapping()->data();
     std::vector<int>   everywhere(static_cast<size_t>(dist->n_nodes_global()), 0);
     std::vector<int>   here(static_cast<size_t>(mesh.n_nodes()), 0);
+    std::vector<char>  in_own(static_cast<size_t>(mesh.n_nodes()), 0);
     ptrdiff_t          bad = 0;
     for (size_t b = 0; b < mesh.n_blocks(); ++b) {
         auto block = mesh.block(b);
@@ -1659,6 +1667,7 @@ static ptrdiff_t count_incomplete_nodes(const Mesh &mesh) {
                 const idx_t node = elems[d][e];
                 here[static_cast<size_t>(node)]++;
                 if (e < block->n_elements_owned()) everywhere[static_cast<size_t>(map[node])]++;
+                if (e < block->n_elements_owned()) in_own[static_cast<size_t>(node)] = 1;
                 if (e < block->n_elements_owned_not_shared()) bad += node >= n_owned;
             }
         }
@@ -1667,9 +1676,14 @@ static ptrdiff_t count_incomplete_nodes(const Mesh &mesh) {
     for (ptrdiff_t i = 0; i < n_owned; ++i) {
         bad += here[static_cast<size_t>(i)] != everywhere[static_cast<size_t>(map[i])];
     }
+    for (ptrdiff_t i = n_owned; i < mesh.n_nodes(); ++i) {
+        bad += (i < n_owned + dist->n_nodes_ghosts()) != (in_own[static_cast<size_t>(i)] != 0);
+    }
     MPI_Allreduce(MPI_IN_PLACE, &bad, 1, mpi_type<ptrdiff_t>(), MPI_SUM, mesh.comm()->get());
     return bad;
 }
+
+#endif
 
 /// The blocks' elements in the order of the file, or in an order without locality; `split`: one block in
 /// two, so that the elements' numbers do not grow with the ranks.
@@ -1700,7 +1714,6 @@ static std::shared_ptr<Mesh> arranged(const std::shared_ptr<Mesh> &mesh, const b
     }
     return std::make_shared<Mesh>(Communicator::self(), blocks, mesh->points());
 }
-#endif
 
 /// The new nodes on edges and faces belong to a rank with all their elements, whatever the order of the
 /// elements and however they are split into blocks.
@@ -1722,13 +1735,14 @@ static int test_mpi_owned_nodes_are_complete() {
     auto      higher = [](const ElemType type) {
         return Transform{type_to_string(type), [type](const std::shared_ptr<Mesh> &m) { return promote_to(type, m); }};
     };
+    Transform thick = {"extruded", [](const std::shared_ptr<Mesh> &m) { return extrude(m, 1.0, 2); }};
     Transform tets = {"HEX8 to TET4", [](const std::shared_ptr<Mesh> &m) { return convert_to(TET4, m); }};
 
     const std::vector<std::pair<Source, std::vector<Transform>>> cases = {
             {{"HEX8", [&] { return Mesh::create_hex8_cube(self, 6, 5, 4); }}, {ss2, ss4, finer, higher(HEX27), tets}},
             {{"TET4", [&] { return Mesh::create_tet4_cube(self, 4, 3, 3); }}, {ss2, ss4, finer, higher(TET10), higher(TET15)}},
-            {{"TRI3", [&] { return create_tri3_square_3d(8, 7); }}, {finer, higher(TRI6)}},
-            {{"QUAD4", [&] { return create_quad4_square_3d(8, 7); }}, {ss2, ss4, finer, higher(QUAD9)}},
+            {{"TRI3", [&] { return create_tri3_square_3d(8, 7); }}, {finer, higher(TRI6), thick}},
+            {{"QUAD4", [&] { return create_quad4_square_3d(8, 7); }}, {ss2, ss4, finer, higher(QUAD9), thick}},
             {{"WEDGE6", [&] { return extrude(create_tri3_square_3d(5, 4), 1.0, 3); }}, {ss2, ss4, finer}},
             {{"hex-dominant", [&] { return repeat_mesh_components(Mesh::create_hex_dominant_serial(self), 8); }}, {ss2, ss4, finer}}};
 
@@ -1758,7 +1772,7 @@ static int test_mpi_owned_nodes_are_complete() {
                     const ptrdiff_t n = count_incomplete_nodes(*out);
                     failures += n != 0;
                     if (n != 0 && comm->rank() == 0) {
-                        std::printf("%s%s%s, %s: %ld nodes without all their elements\n",
+                        std::printf("%s%s%s, %s: %ld nodes without all their elements, or out of place\n",
                                     c.first.first.c_str(),
                                     split ? " in split blocks" : "",
                                     scattered ? ", scattered" : "",
@@ -1778,9 +1792,593 @@ static int test_mpi_owned_nodes_are_complete() {
 #endif
 }
 
+/// A side by its corners' numbers in the whole mesh, in their order; -1 for the fourth of a triangle.
+using SideGids = std::array<large_idx_t, 4>;
+
+static SideGids sorted(SideGids side) {
+    std::sort(side.begin(), side.end());
+    return side;
+}
+
+/// The coordinates of all nodes, and the sides of all ranks' own elements.
+struct WholeMesh {
+    std::vector<double>   x;
+    std::vector<SideGids> sides;
+
+    explicit WholeMesh(Mesh &mesh) {
+        const bool         mpi   = mesh.is_distributed();
+        const large_idx_t *map   = mpi ? mesh.distributed()->node_mapping()->data() : nullptr;
+        const ptrdiff_t    n_all = mpi ? mesh.distributed()->n_nodes_global() : mesh.n_nodes();
+        const ptrdiff_t    n_own = mpi ? mesh.distributed()->n_nodes_owned() : mesh.n_nodes();
+        x.assign(static_cast<size_t>(3 * n_all), 0);
+        for (ptrdiff_t i = 0; i < n_own; ++i) {
+            for (int d = 0; d < 3; ++d) x[static_cast<size_t>(3 * (map ? map[i] : i) + d)] = mesh.points()->data()[d][i];
+        }
+        for (size_t b = 0; b < mesh.n_blocks(); ++b) {
+            const ptrdiff_t n = mpi ? mesh.block(b)->n_elements_owned() : mesh.block(b)->n_elements();
+            for (ptrdiff_t e = 0; e < n; ++e) {
+                const auto type = mesh.block(b)->element_type();
+                for (int s = 0; s < elem_num_sides(is_semistructured_type(type) ? ss_source_family(type) : type); ++s) add(mesh, b, e, s);
+            }
+        }
+        gather(mesh);
+    }
+
+    void add(Mesh &mesh, const size_t b, const ptrdiff_t e, const int s) {
+        const large_idx_t *map = mesh.is_distributed() ? mesh.distributed()->node_mapping()->data() : nullptr;
+        const auto         type   = mesh.block(b)->element_type();
+        const auto         family = is_semistructured_type(type) ? ss_source_family(type) : type;
+        int                corners[8] = {0, 1, 2, 3, 4, 5, 6, 7}, n_corners = 0;
+        if (is_semistructured_type(type)) ss_source_family_corners(family, semistructured_level(type), corners, &n_corners);
+        LocalSideTable lst;
+        lst.fill(family);
+        SideGids side = {-1, -1, -1, -1};
+        for (int k = 0; k < lst.nnxs_side[s]; ++k) {
+            const idx_t node             = mesh.block(b)->elements()->data()[corners[lst(s, k)]][e];
+            side[static_cast<size_t>(k)] = map ? map[node] : node;
+        }
+        sides.push_back(side);
+    }
+
+    void gather(Mesh &mesh) {
+#ifdef SMESH_ENABLE_MPI
+        if (!mesh.is_distributed()) return;
+        MPI_Comm comm = mesh.comm()->get();
+        MPI_Allreduce(MPI_IN_PLACE, x.data(), static_cast<int>(x.size()), MPI_DOUBLE, MPI_SUM, comm);
+        gather_sides(comm);
+#endif
+    }
+
+#ifdef SMESH_ENABLE_MPI
+    void gather_sides(MPI_Comm comm) {
+        int size = 1, n = static_cast<int>(4 * sides.size());
+        MPI_Comm_size(comm, &size);
+        std::vector<int> count(static_cast<size_t>(size)), at(static_cast<size_t>(size) + 1, 0);
+        MPI_Allgather(&n, 1, MPI_INT, count.data(), 1, MPI_INT, comm);
+        for (size_t r = 0; r < count.size(); ++r) at[r + 1] = at[r] + count[r];
+        std::vector<SideGids> all(static_cast<size_t>(at.back() / 4));
+        MPI_Allgatherv(sides.data(), n, mpi_type<large_idx_t>(), all.data(), count.data(), at.data(), mpi_type<large_idx_t>(), comm);
+        sides.swap(all);
+    }
+#endif
+
+    /// The sides that no other element has. Two triangles and the quadrilateral they lie on have each other.
+    std::vector<SideGids> open_sides() const {
+        std::map<SideGids, std::pair<int, SideGids>> count;
+        for (const auto &side : sides) {
+            auto &c = count[sorted(side)];
+            c.first++;
+            c.second = side;
+        }
+        const auto open = [&](const SideGids &side) {
+            const auto it = count.find(sorted(side));
+            return it != count.end() && it->second.first == 1;
+        };
+        std::set<SideGids>    met;
+        std::vector<SideGids> ret;
+        for (const auto &c : count) {
+            const SideGids q = c.second.second;
+            if (c.second.first != 1 || q[3] < 0) continue;
+            const SideGids halves[2][2] = {{{q[0], q[1], q[2], -1}, {q[0], q[2], q[3], -1}}, {{q[1], q[2], q[3], -1}, {q[1], q[3], q[0], -1}}};
+            for (const auto &h : halves) {
+                if (open(h[0]) && open(h[1])) met.insert({c.first, sorted(h[0]), sorted(h[1])});
+            }
+        }
+        for (const auto &c : count) {
+            if (c.second.first == 1 && !met.count(c.first)) ret.push_back(c.second.second);
+        }
+        return ret;
+    }
+
+    /// Area of the sides, and the volume inside of them if they are closed.
+    std::array<double, 2> measure(const std::vector<SideGids> &of) const {
+        std::array<double, 2> ret = {0, 0};
+        for (const auto &q : of) {
+            for (int half = 0; half < (q[3] < 0 ? 1 : 2); ++half) {
+                const double *const a = &x[static_cast<size_t>(3 * q[0])];
+                const double *const b = &x[static_cast<size_t>(3 * q[static_cast<size_t>(1 + half)])];
+                const double *const c = &x[static_cast<size_t>(3 * q[static_cast<size_t>(2 + half)])];
+                double              n[3];
+                for (int d = 0; d < 3; ++d) {
+                    const int i = (d + 1) % 3, j = (d + 2) % 3;
+                    n[d] = ((b[i] - a[i]) * (c[j] - a[j]) - (b[j] - a[j]) * (c[i] - a[i])) / 2;
+                }
+                ret[0] += std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                ret[1] += (a[0] * n[0] + a[1] * n[1] + a[2] * n[2]) / 3;
+            }
+        }
+        return ret;
+    }
+};
+
+/// Whether the elements of two meshes, taken block after block, are of the same types and have their nodes at the
+/// same places.
+static bool same_elements(Mesh &a, Mesh &b) {
+    for (size_t k = 0; k < std::min(a.n_blocks(), b.n_blocks()); ++k) {
+        if (a.element_type(static_cast<block_idx_t>(k)) != b.element_type(static_cast<block_idx_t>(k))) return false;
+    }
+    const auto places = [](Mesh &mesh) {
+        std::vector<geom_t> ret;
+        for (size_t k = 0; k < mesh.n_blocks(); ++k) {
+            auto block = mesh.block(k);
+            for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
+                for (int i = 0; i < block->n_nodes_per_element(); ++i) {
+                    for (int d = 0; d < mesh.spatial_dimension(); ++d) ret.push_back(mesh.points()->data()[d][block->elements()->data()[i][e]]);
+                }
+            }
+        }
+        return ret;
+    };
+    return a.n_nodes() == b.n_nodes() && places(a) == places(b);
+}
+
+/// An element of level 1 has the corners of the linear one, in lattice order.
+static int test_refine_level_one_types() {
+    auto self  = Communicator::self();
+    auto shell = create_quad4_square_3d(3, 2);
+    shell->block(0)->set_element_type(QUADSHELL4);
+    SMESH_TEST_EQ(to_semistructured(2, shell)->element_type(0), PROTEUS_QUADSHELL9);
+    for (const int level : {1, 2, 3, 4}) {
+        auto hex  = to_semistructured(level, Mesh::create_cube(self, HEX8, 3, 2, 2));
+        auto hex1 = to_semistructured(level, Mesh::create_cube(self, PROTEUS_HEX8, 3, 2, 2));
+        SMESH_TEST_ASSERT(hex && hex1 && same_elements(*hex, *hex1));
+        for (const auto &mesh : {shell,
+                                 Mesh::create_square(self, QUAD4, 3, 2),
+                                 Mesh::create_cube(self, TET4, 2, 2, 2),
+                                 extrude(Mesh::create_tri3_square(self, 2, 2), 1, 2),
+                                 arranged(Mesh::create_cube(self, HEX8, 3, 2, 2), false, true)}) {
+            auto once  = to_semistructured(level, mesh);
+            auto twice = to_semistructured(level, to_semistructured(1, mesh));
+            SMESH_TEST_ASSERT(once && twice && same_elements(*once, *twice));
+        }
+    }
+    // Refined already: refused
+    SMESH_TEST_ASSERT(!to_semistructured(2, to_semistructured(2, Mesh::create_cube(self, HEX8, 2, 2, 2))));
+    return SMESH_TEST_SUCCESS;
+}
+
+/// The graph couples the nodes of the micro elements, whatever the element and the number of blocks.
+static int test_graph_of_refined_meshes() {
+    auto self = Communicator::self();
+    const std::vector<std::shared_ptr<Mesh>> meshes = {Mesh::create_cube(self, HEX8, 3, 2, 2),
+                                                       Mesh::create_tet4_cube(self, 2, 2, 2),
+                                                       extrude(Mesh::create_tri3_square(self, 2, 2), 1, 2),
+                                                       Mesh::create_square(self, QUAD4, 3, 2),
+                                                       Mesh::create_hex8_tet4_cube(self, 2, 2, 2),
+                                                       Mesh::create_hex_dominant_serial(self)};
+    for (const auto &mesh : meshes) {
+        for (const int level : {1, 2, 4}) {
+            for (const bool split : {false, true}) {
+                if (split && mesh->n_blocks() > 1) continue;
+                auto ss = to_semistructured(level, split ? arranged(mesh, false, true) : mesh);
+                SMESH_TEST_ASSERT(ss != nullptr);
+                std::vector<std::set<idx_t>> rows(static_cast<size_t>(ss->n_nodes()));
+                auto                         linear = ss_to_linear(ss);
+                for (size_t b = 0; b < linear->n_blocks(); ++b) {
+                    auto       block = linear->block(b);
+                    const auto nodes = block->elements()->data();
+                    for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
+                        for (int i = 0; i < block->n_nodes_per_element(); ++i) {
+                            for (int j = 0; j < block->n_nodes_per_element(); ++j) rows[nodes[i][e]].insert(nodes[j][e]);
+                        }
+                    }
+                }
+                auto graph = ss->node_to_node_graph();
+                auto upper = ss->node_to_node_graph_upper_triangular();
+                SMESH_TEST_ASSERT(graph && upper);
+                SMESH_TEST_EQ(graph->n_nodes(), ss->n_nodes());
+                SMESH_TEST_EQ(upper->n_nodes(), ss->n_nodes());
+                for (ptrdiff_t i = 0; i < ss->n_nodes(); ++i) {
+                    const auto &row   = rows[static_cast<size_t>(i)];
+                    const auto  begin = graph->rowptr()->data();
+                    const auto  right = upper->rowptr()->data();
+                    SMESH_TEST_ASSERT(std::vector<idx_t>(row.begin(), row.end()) ==
+                                      std::vector<idx_t>(graph->colidx()->data() + begin[i], graph->colidx()->data() + begin[i + 1]));
+                    SMESH_TEST_ASSERT(std::vector<idx_t>(row.upper_bound(static_cast<idx_t>(i)), row.end()) ==
+                                      std::vector<idx_t>(upper->colidx()->data() + right[i], upper->colidx()->data() + right[i + 1]));
+                }
+            }
+        }
+    }
+    return SMESH_TEST_SUCCESS;
+}
+
+/// The blocks of a mesh have the nodes of their common faces in common.
+static int test_promote_blocks() {
+    auto self = Communicator::self();
+    for (const enum ElemType type : {TET10, TET15}) {
+        auto whole  = promote_to(type, Mesh::create_tet4_cube(self, 3, 2, 2));
+        auto blocks = promote_to(type, arranged(Mesh::create_tet4_cube(self, 3, 2, 2), false, true));
+        SMESH_TEST_ASSERT(whole && blocks);
+        SMESH_TEST_ASSERT(blocks->n_blocks() > 1);
+        SMESH_TEST_EQ(blocks->n_nodes(), whole->n_nodes());
+        SMESH_TEST_EQ(blocks->n_elements(), whole->n_elements());
+        // Every node belongs to an element, and no two are at the same place.
+        std::set<std::array<geom_t, 3>> places;
+        for (size_t b = 0; b < blocks->n_blocks(); ++b) {
+            auto block = blocks->block(b);
+            SMESH_TEST_EQ(block->element_type(), type);
+            for (int i = 0; i < block->n_nodes_per_element(); ++i) {
+                for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
+                    const idx_t node = block->elements()->data()[i][e];
+                    const auto  x    = blocks->points()->data();
+                    places.insert({x[0][node], x[1][node], x[2][node]});
+                }
+            }
+        }
+        SMESH_TEST_EQ(static_cast<ptrdiff_t>(places.size()), blocks->n_nodes());
+    }
+    return SMESH_TEST_SUCCESS;
+}
+
+/// A side inside the mesh has an element on both sides. A selection takes it once, from the element it has in
+/// the whole mesh, also where the two are different ranks', and where a hexahedron meets two tetrahedra.
+static int test_sides_inside_the_mesh_are_taken_once() {
+    auto comm = Communicator::world();
+    auto self = Communicator::self();
+    using Source = std::pair<std::string, std::function<std::shared_ptr<Mesh>()>>;
+    const std::vector<Source> cases = {{"HEX8", [&] { return Mesh::create_hex8_cube(self, 4, 4, 4); }},
+                                       {"TET4", [&] { return Mesh::create_tet4_cube(self, 4, 4, 4); }},
+                                       {"HEX8 + TET4", [&] { return Mesh::create_hex8_tet4_cube(self, 4, 4, 4); }}};
+
+    int token = 0;
+    if (comm->rank() == 0) {
+        token = static_cast<int>(std::time(nullptr)) + 15485863;
+    }
+    comm->broadcast(&token, 1, 0);
+
+    int failures = 0, id = 0;
+    for (const auto &c : cases) {
+        for (const bool scattered : {false, true}) {
+            const Path path = make_tmp_path(("smesh_mpi_inside_" + std::to_string(id++)).c_str(), token);
+            if (comm->rank() == 0) {
+                std::filesystem::remove_all(path.to_string());
+                SMESH_TEST_ASSERT(arranged(c.second(), scattered, false)->write(path) == SMESH_SUCCESS);
+            }
+            comm->barrier();
+            for (const int level : {1, 2}) {
+                std::shared_ptr<Mesh> meshes[2] = {Mesh::create_from_file(self, path), Mesh::create_from_file(comm, path)};
+                if (level > 1) {
+                    for (auto &mesh : meshes) mesh = to_semistructured(level, mesh);
+                }
+                for (int plane = 0; plane < 9; ++plane) {
+                    std::array<double, 2> found[2];
+                    for (int m = 0; m < 2; ++m) {
+                        const geom_t at = static_cast<geom_t>(plane % 3 + 1) / 4;
+                        WholeMesh    whole(*meshes[m]);
+                        whole.sides.clear();
+                        for (const auto &ss :
+                             Sideset::create_from_plane(meshes[m], plane / 3 == 0, plane / 3 == 1, plane / 3 == 2, at, 1e-5)) {
+                            for (ptrdiff_t i = 0; i < ss->size(); ++i) {
+                                whole.add(*meshes[m], static_cast<size_t>(ss->block_id()), ss->parent()->data()[i], ss->lfi()->data()[i]);
+                            }
+                        }
+#ifdef SMESH_ENABLE_MPI
+                        if (meshes[m]->is_distributed()) whole.gather_sides(comm->get());
+#endif
+                        found[m] = whole.measure(whole.sides);
+                    }
+                    const bool ok = std::abs(found[0][0] - 1) < 1e-5 && std::abs(found[1][0] - 1) < 1e-5 &&
+                                    std::abs(found[0][1] - found[1][1]) < 1e-5;
+                    failures += !ok;
+                    if (!ok && comm->rank() == 0) {
+                        std::printf("%s%s, level %d, plane %d: area %g, moment %g; on one rank %g, %g\n",
+                                    c.first.c_str(),
+                                    scattered ? ", scattered" : "",
+                                    level,
+                                    plane,
+                                    found[1][0],
+                                    found[1][1],
+                                    found[0][0],
+                                    found[0][1]);
+                    }
+                }
+            }
+            comm->barrier();
+            if (comm->rank() == 0) {
+                std::filesystem::remove_all(path.to_string());
+            }
+        }
+    }
+    SMESH_TEST_EQ(failures, 0);
+    return SMESH_TEST_SUCCESS;
+}
+
+/// Two pyramids on one base, whose corners they count from different ones.
+static std::shared_ptr<Mesh> create_two_pyramids() {
+    const geom_t x[6][3]   = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0.5, 0.5, 1}, {0.5, 0.5, -1}};
+    const idx_t  pyr[2][5] = {{0, 1, 2, 3, 4}, {1, 0, 3, 2, 5}};
+    auto         points    = create_host_buffer<geom_t>(3, 6);
+    auto         elements  = create_host_buffer<idx_t>(5, 2);
+    for (int i = 0; i < 6; ++i) {
+        for (int d = 0; d < 3; ++d) points->data()[d][i] = x[i][d];
+    }
+    for (int e = 0; e < 2; ++e) {
+        for (int k = 0; k < 5; ++k) elements->data()[k][e] = pyr[e][k];
+    }
+    return std::make_shared<Mesh>(Communicator::self(), PYRAMID5, elements, points);
+}
+
+/// Prisms or pyramids, and at their quadrilateral sides elements whose triangles cut them along one of the diagonals
+struct CutSides {
+    std::vector<std::array<geom_t, 3>> x;
+    std::vector<std::array<idx_t, 6>>  wedges;
+    std::vector<std::array<idx_t, 5>>  pyramids;
+    std::vector<std::array<idx_t, 4>>  tets;
+
+    /// q: the corners of the side in the order of LocalSideTable, which goes around it counterclockwise from outside
+    void add_at(const idx_t *const q, const int cut, const enum ElemType type) {
+        if (cut == QUAD_WHOLE) return;
+        const auto a = x[q[0]], b = x[q[1]], d = x[q[3]];
+        const geom_t u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, v[3] = {d[0] - a[0], d[1] - a[1], d[2] - a[2]};
+        const geom_t n[3]  = {(u[1] * v[2] - u[2] * v[1]) / 2, (u[2] * v[0] - u[0] * v[2]) / 2, (u[0] * v[1] - u[1] * v[0]) / 2};
+        const idx_t  first = static_cast<idx_t>(x.size());
+        if (type == TET4) {
+            const auto c = x[q[2]];
+            x.push_back({(a[0] + c[0]) / 2 + n[0], (a[1] + c[1]) / 2 + n[1], (a[2] + c[2]) / 2 + n[2]});
+        } else {
+            for (int k = 0; k < 4; ++k) x.push_back({x[q[k]][0] + n[0], x[q[k]][1] + n[1], x[q[k]][2] + n[2]});
+        }
+        for (int half = 0; half < 2; ++half) {
+            const int *const t = cut_quad_triangle[cut][half];
+            if (type == TET4) {
+                tets.push_back({q[t[0]], q[t[1]], q[t[2]], first});
+            } else if (type == WEDGE6) {
+                wedges.push_back({q[t[0]], q[t[1]], q[t[2]], first + t[0], first + t[1], first + t[2]});
+            } else {
+                // On the base an edge of the square and its copy outside; the third corner is the apex
+                const int i = t[half], j = t[half + 1], apex = t[(half + 2) % 3];
+                pyramids.push_back({q[j], q[i], first + i, first + j, q[apex]});
+            }
+        }
+    }
+
+    /// Apart from the i others before
+    static std::array<geom_t, 3> place(const int i, const geom_t dx, const geom_t dy, const geom_t dz) {
+        return {static_cast<geom_t>(4 * (i % 5) - 8) + dx, static_cast<geom_t>(4 * (i / 5 % 5) - 8) + dy, static_cast<geom_t>(4 * (i / 25) - 8) + dz};
+    }
+
+    /// Prism and cuts of its three quadrilateral sides, or pyramid and cut of its base
+    void add_wedge(const int i, const int cuts[3], const enum ElemType type) {
+        const idx_t o = static_cast<idx_t>(x.size());
+        for (int k = 0; k < 6; ++k) x.push_back(place(i, k % 3 == 1, k % 3 == 2, static_cast<geom_t>(k / 3)));
+        wedges.push_back({o, o + 1, o + 2, o + 3, o + 4, o + 5});
+        LocalSideTable lst;
+        lst.fill(WEDGE6);
+        for (int s = 0; s < 3; ++s) {
+            const idx_t q[4] = {o + lst(s, 0), o + lst(s, 1), o + lst(s, 2), o + lst(s, 3)};
+            add_at(q, cuts[s], type);
+        }
+        // With one at each triangle too: up to eight neighbours
+        for (int s = 3; s < 5 && type != PYRAMID5; ++s) {
+            const idx_t q[3]  = {o + lst(s, 0), o + lst(s, 1), o + lst(s, 2)};
+            const idx_t first = static_cast<idx_t>(x.size());
+            const auto  a     = x[q[0]];
+            const auto  up    = static_cast<geom_t>(s == 3 ? -0.5 : 0.5);
+            if (type == TET4) {
+                x.push_back({a[0] + geom_t(0.25), a[1] + geom_t(0.25), a[2] + up});
+                tets.push_back({q[0], q[1], q[2], first});
+            } else {
+                for (int k = 0; k < 3; ++k) x.push_back({x[q[k]][0], x[q[k]][1], x[q[k]][2] + up});
+                wedges.push_back({q[0], q[1], q[2], first, first + 1, first + 2});
+            }
+        }
+    }
+
+    void add_pyramid(const int i, const int cut) {
+        const idx_t o = static_cast<idx_t>(x.size());
+        for (int k = 0; k < 4; ++k) x.push_back(place(i, k == 1 || k == 2, k > 1, 0));
+        x.push_back(place(i, 0.5, 0.5, 1));
+        pyramids.push_back({o, o + 1, o + 2, o + 3, o + 4});
+        LocalSideTable lst;
+        lst.fill(PYRAMID5);
+        const idx_t q[4] = {o + lst(4, 0), o + lst(4, 1), o + lst(4, 2), o + lst(4, 3)};
+        add_at(q, cut, PYRAMID5);
+    }
+
+    /// With the nodes numbered at random
+    std::shared_ptr<Mesh> mesh() const {
+        const size_t       n = x.size();
+        std::vector<idx_t> number(n);
+        for (size_t i = 0; i < n; ++i) number[i] = static_cast<idx_t>(i);
+        unsigned state = 11;
+        for (size_t i = n - 1; i > 0; --i) {
+            state = state * 1664525u + 1013904223u;
+            std::swap(number[i], number[(state >> 8) % (i + 1)]);
+        }
+        auto points = create_host_buffer<geom_t>(3, n);
+        for (size_t i = 0; i < n; ++i) {
+            for (int d = 0; d < 3; ++d) points->data()[d][number[i]] = x[i][static_cast<size_t>(d)];
+        }
+        std::vector<std::shared_ptr<Mesh::Block>> blocks;
+        const auto                                block = [&](const char *name, const enum ElemType type, const auto &from) {
+            if (from.empty()) return;
+            auto elements = create_host_buffer<idx_t>(from[0].size(), from.size());
+            for (size_t e = 0; e < from.size(); ++e) {
+                for (size_t k = 0; k < from[e].size(); ++k) elements->data()[k][e] = number[static_cast<size_t>(from[e][k])];
+            }
+            blocks.push_back(std::make_shared<Mesh::Block>(name, type, elements));
+        };
+        block("wedges", WEDGE6, wedges);
+        block("pyramids", PYRAMID5, pyramids);
+        block("tets", TET4, tets);
+        return std::make_shared<Mesh>(Communicator::self(), blocks, points);
+    }
+};
+
+/// Prisms with every choice of whole and cut sides, or with those cut on all three so that three tetrahedra fill them
+static std::shared_ptr<Mesh> create_wedges_with_cut_sides(const enum ElemType type, const bool all) {
+    CutSides ret;
+    for (int i = 0; i < 4 * 27; ++i) {
+        const int  c[3] = {i % 3, i / 3 % 3, i / 9 % 3};
+        const bool three_fill = c[0] && c[1] && c[2] && !(c[0] == c[1] && c[1] == c[2]);
+        if (all || three_fill) ret.add_wedge(i, c, type);
+    }
+    return ret.mesh();
+}
+
+static std::shared_ptr<Mesh> create_pyramids_with_cut_sides() {
+    CutSides ret;
+    for (int i = 0; i < 12; ++i) ret.add_pyramid(i, i % 3);
+    return ret.mesh();
+}
+
+/// Converted to tetrahedra, or refined, elements of any kind have their sides in common and fill the mesh. The
+/// tetrahedra take the sidesets along.
+static int test_conversion_and_refinement_conform() {
+    auto comm = Communicator::world();
+    auto self = Communicator::self();
+    using Source = std::pair<std::string, std::function<std::shared_ptr<Mesh>()>>;
+    const std::vector<Source> cases = {
+            {"HEX8", [&] { return Mesh::create_hex8_cube(self, 4, 3, 3); }},
+            {"WEDGE6", [&] { return extrude(create_tri3_square_3d(5, 4), 1.0, 3); }},
+            {"PYRAMID5", [&] { return repeat_mesh_components(create_two_pyramids(), 9); }},
+            {"HEX8 + TET4", [&] { return Mesh::create_hex8_tet4_cube(self, 4, 3, 3); }},
+            {"WEDGE6 + TET4", [&] { return create_wedges_with_cut_sides(TET4, true); }},
+            {"WEDGE6 + TET4, three fill", [&] { return create_wedges_with_cut_sides(TET4, false); }},
+            {"WEDGE6 on WEDGE6", [&] { return create_wedges_with_cut_sides(WEDGE6, true); }},
+            {"WEDGE6 on WEDGE6, three fill", [&] { return create_wedges_with_cut_sides(WEDGE6, false); }},
+            {"PYRAMID5 on PYRAMID5", [&] { return create_pyramids_with_cut_sides(); }},
+            {"HEX8 + WEDGE6", [&] { return Mesh::create_hex_dominant_cylinder(self, 1, 1, 1, 8, 3, 0); }},
+            {"hex-dominant", [&] { return repeat_mesh_components(Mesh::create_hex_dominant_serial(self), 8); }}};
+
+    int token = 0;
+    if (comm->rank() == 0) {
+        token = static_cast<int>(std::time(nullptr)) + 104729;
+    }
+    comm->broadcast(&token, 1, 0);
+
+    int failures = 0, id = 0;
+    for (const auto &c : cases) {
+        for (const bool scattered : {false, true}) {
+            const Path path = make_tmp_path(("smesh_mpi_tet4_" + std::to_string(id++)).c_str(), token);
+            if (comm->rank() == 0) {
+                std::filesystem::remove_all(path.to_string());
+                SMESH_TEST_ASSERT(arranged(c.second(), scattered, false)->write(path) == SMESH_SUCCESS);
+            }
+            comm->barrier();
+            auto mesh = Mesh::create_from_file(comm, path);
+            SMESH_TEST_ASSERT(mesh != nullptr);
+            SMESH_TEST_EQ(mesh->is_distributed(), comm->size() > 1);
+
+            const WholeMesh before(*mesh);
+            const auto      skin_before = before.measure(before.open_sides());
+            const auto      as_before   = [&](const std::array<double, 2> &skin) {
+                return std::abs(skin[0] - skin_before[0]) < 1e-5 * skin_before[0] && std::abs(skin[1] - skin_before[1]) < 1e-5 * skin_before[1];
+            };
+            for (const int level : {2, 3}) {
+                auto fine = level == 2 ? refine(mesh, 1) : ss_to_linear(to_semistructured(level, mesh));
+                SMESH_TEST_ASSERT(fine != nullptr);
+                const WholeMesh whole(*fine);
+                const auto      skin = whole.measure(whole.open_sides());
+                failures += !as_before(skin);
+                if (!as_before(skin) && comm->rank() == 0) {
+                    std::printf("%s%s, refined at level %d: area %g of %g, volume %g of %g\n",
+                                c.first.c_str(),
+                                scattered ? ", scattered" : "",
+                                level,
+                                skin[0],
+                                skin_before[0],
+                                skin[1],
+                                skin_before[1]);
+                }
+            }
+
+            int n_skins = 0;
+            for (auto &skin : skin_sidesets(mesh)) {
+                mesh->add_sideset("skin" + std::to_string(n_skins++), skin);
+            }
+            auto tets = convert_to(TET4, mesh);
+            SMESH_TEST_ASSERT(tets != nullptr);
+            SMESH_TEST_EQ(static_cast<int>(tets->sidesets().size()), n_skins);
+            double inverted = 0;
+            for (size_t b = 0; b < tets->n_blocks(); ++b) {
+                SMESH_TEST_EQ(tets->element_type(static_cast<block_idx_t>(b)), TET4);
+                const auto t = tets->block(b)->elements()->data();
+                const auto x = tets->points()->data();
+                for (ptrdiff_t e = 0; e < tets->block(b)->n_elements(); ++e) {
+                    double j[3][3];
+                    for (int k = 0; k < 3; ++k) {
+                        for (int d = 0; d < 3; ++d) j[k][d] = (double)x[d][t[k + 1][e]] - (double)x[d][t[0][e]];
+                    }
+                    inverted += j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0]) +
+                                        j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]) <= 0;
+                }
+            }
+
+            const WholeMesh after(*tets);
+            if (mesh->element_type(0) == WEDGE6 && c.first.find("three fill") != std::string::npos) {
+                SMESH_TEST_EQ(tets->n_elements(0), 3 * mesh->n_elements(0));
+            }
+            const auto      open_after  = after.open_sides();
+            const auto      skin_after  = after.measure(open_after);
+            WholeMesh       along       = after;
+            along.sides.clear();
+            for (const auto &named : tets->sidesets()) {
+                const auto &ss = named.second;
+                for (ptrdiff_t i = 0; i < ss->size(); ++i) {
+                    along.add(*tets, static_cast<size_t>(ss->block_id()), ss->parent()->data()[i], ss->lfi()->data()[i]);
+                }
+            }
+#ifdef SMESH_ENABLE_MPI
+            if (tets->is_distributed()) along.gather_sides(comm->get());
+#endif
+            std::set<SideGids> open, taken;
+            for (const auto &side : open_after) open.insert(sorted(side));
+            for (const auto &side : along.sides) taken.insert(sorted(side));
+
+            const bool ok = inverted == 0 && as_before(skin_after) && open == taken && along.sides.size() == taken.size();
+            failures += !ok;
+            if (!ok && comm->rank() == 0) {
+                std::printf("%s%s to TET4: area %g of %g, volume %g of %g, %g inverted, %ld sides in the sidesets of %ld\n",
+                            c.first.c_str(),
+                            scattered ? ", scattered" : "",
+                            skin_after[0],
+                            skin_before[0],
+                            skin_after[1],
+                            skin_before[1],
+                            inverted,
+                            static_cast<long>(along.sides.size()),
+                            static_cast<long>(open.size()));
+            }
+            comm->barrier();
+            if (comm->rank() == 0) {
+                std::filesystem::remove_all(path.to_string());
+            }
+        }
+    }
+    SMESH_TEST_EQ(failures, 0);
+    return SMESH_TEST_SUCCESS;
+}
+
 int main(int argc, char **argv) {
     SMESH_UNIT_TEST_INIT(argc, argv);
     SMESH_RUN_TEST(test_serial_trishell3_refine);
+    SMESH_RUN_TEST(test_refine_level_one_types);
+    SMESH_RUN_TEST(test_promote_blocks);
+    SMESH_RUN_TEST(test_graph_of_refined_meshes);
+    SMESH_RUN_TEST(test_conversion_and_refinement_conform);
+    SMESH_RUN_TEST(test_sides_inside_the_mesh_are_taken_once);
     SMESH_RUN_TEST(test_mpi_hex8_refine);
     SMESH_RUN_TEST(test_mpi_tet4_refine);
     SMESH_RUN_TEST(test_mpi_tri3_refine);

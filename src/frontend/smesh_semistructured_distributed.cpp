@@ -8,12 +8,14 @@
 #include "smesh_sshex8_mesh.hpp"
 #include "smesh_ssquad4.hpp"
 #include "smesh_ssquad4_mesh.hpp"
+#include "smesh_ssmixed_graph.hpp"
 #include "smesh_sspyramid.hpp"
 #include "smesh_sspyramid_mesh.hpp"
 #include "smesh_sstet4.hpp"
 #include "smesh_sstet4_mesh.hpp"
 #include "smesh_sswedge.hpp"
 #include "smesh_sswedge_mesh.hpp"
+#include "smesh_tet4_split.hpp"
 #include "smesh_tracer.hpp"
 
 #include <algorithm>
@@ -144,55 +146,6 @@ static void fill_hier_node_gids(const ptrdiff_t          n_uniq,
                 g += (large_idx_t)n_edges * (large_idx_t)n_edge_t[k] +
                      (large_idx_t)n_faces * (large_idx_t)n_face_t[k] + entity_gid[u] * (large_idx_t)n_vol_t[k] +
                      (large_idx_t)tr;
-            }
-            out[u * (ptrdiff_t)n_per + t] = g;
-        }
-    }
-}
-
-/// kind: 0 edge, 1 HEX face, 2 TET face, 3 HEX vol, 4 TET vol
-static void fill_hier_mixed_node_gids(const ptrdiff_t          n_uniq,
-                                      const int                n_per,
-                                      const int                kind,
-                                      const large_idx_t *const entity_gid,
-                                      const int         *const slot_layer,
-                                      const int         *const slot_rank,
-                                      const int         *const n_edge_t,
-                                      const int         *const n_hex_face_t,
-                                      const int         *const n_tet_face_t,
-                                      const int         *const n_hex_vol_t,
-                                      const int         *const n_tet_vol_t,
-                                      const large_idx_t *const layer_base,
-                                      const ptrdiff_t          n_edges,
-                                      const ptrdiff_t          n_hex_faces,
-                                      const ptrdiff_t          n_tet_faces,
-                                      const ptrdiff_t          n_hex_elem,
-                                      large_idx_t             *const out) {
-    for (ptrdiff_t u = 0; u < n_uniq; ++u) {
-        for (int t = 0; t < n_per; ++t) {
-            const int   k  = slot_layer[t];
-            const int   tr = slot_rank[t];
-            large_idx_t g  = layer_base[k];
-            if (kind == 0) {
-                g += entity_gid[u] * (large_idx_t)n_edge_t[k] + (large_idx_t)tr;
-            } else if (kind == 1) {
-                g += (large_idx_t)n_edges * (large_idx_t)n_edge_t[k] +
-                     entity_gid[u] * (large_idx_t)n_hex_face_t[k] + (large_idx_t)tr;
-            } else if (kind == 2) {
-                g += (large_idx_t)n_edges * (large_idx_t)n_edge_t[k] +
-                     (large_idx_t)n_hex_faces * (large_idx_t)n_hex_face_t[k] +
-                     entity_gid[u] * (large_idx_t)n_tet_face_t[k] + (large_idx_t)tr;
-            } else if (kind == 3) {
-                g += (large_idx_t)n_edges * (large_idx_t)n_edge_t[k] +
-                     (large_idx_t)n_hex_faces * (large_idx_t)n_hex_face_t[k] +
-                     (large_idx_t)n_tet_faces * (large_idx_t)n_tet_face_t[k] +
-                     entity_gid[u] * (large_idx_t)n_hex_vol_t[k] + (large_idx_t)tr;
-            } else {
-                g += (large_idx_t)n_edges * (large_idx_t)n_edge_t[k] +
-                     (large_idx_t)n_hex_faces * (large_idx_t)n_hex_face_t[k] +
-                     (large_idx_t)n_tet_faces * (large_idx_t)n_tet_face_t[k] +
-                     (large_idx_t)n_hex_elem * (large_idx_t)n_hex_vol_t[k] +
-                     entity_gid[u] * (large_idx_t)n_tet_vol_t[k] + (large_idx_t)tr;
             }
             out[u * (ptrdiff_t)n_per + t] = g;
         }
@@ -670,7 +623,6 @@ static void fill_hier_hexdom_node_gids(const ptrdiff_t          n_uniq,
 
 }  // namespace
 
-#include "smesh_semistructured_distributed_hex_tet.inc.hpp"
 #include "smesh_semistructured_distributed_quad.inc.hpp"
 #include "smesh_semistructured_distributed_wedge_pyramid.inc.hpp"
 #include "smesh_semistructured_distributed_hex_dominant.inc.hpp"
@@ -705,17 +657,6 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
             other_family = f;
         }
     }
-    if (has_hex && has_tet && !has_wedge && !has_pyramid) {
-        if (has_other || has_quad) {
-            fprintf(stderr, "to_semistructured: mixed-family semistructured conversion is not implemented\n");
-            return nullptr;
-        }
-        if (use_GLL) {
-            fprintf(stderr, "to_semistructured: GLL nodes are not implemented for mixed HEX+TET SS\n");
-            return nullptr;
-        }
-        return to_semistructured_distributed_hex_tet(level, mesh, hierarchical_ordering);
-    }
     if (has_quad && (has_hex || has_tet || has_wedge || has_pyramid || has_other)) {
         fprintf(stderr, "to_semistructured: mixed-family semistructured conversion is not implemented\n");
         return nullptr;
@@ -724,7 +665,16 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
         fprintf(stderr, "to_semistructured: mixed-family semistructured conversion is not implemented\n");
         return nullptr;
     }
-    if ((has_wedge || has_pyramid) && (has_hex || has_tet || (has_wedge && has_pyramid))) {
+    int cut_sides = 0;
+    if ((has_wedge || has_pyramid) && has_hex + has_tet + has_wedge + has_pyramid == 1) {
+        CutQuads cut;
+        if (find_cut_quads(*mesh, cut) != SMESH_SUCCESS) {
+            return nullptr;
+        }
+        cut_sides = has_cut_quads(cut);
+        SMESH_MPI_CATCH(MPI_Allreduce(MPI_IN_PLACE, &cut_sides, 1, MPI_INT, MPI_MAX, mesh->comm()->get()));
+    }
+    if (has_hex + has_tet + has_wedge + has_pyramid > 1 || cut_sides) {
         if (use_GLL) {
             fprintf(stderr, "to_semistructured: GLL nodes are not implemented for mixed HEX-dominant SS\n");
             return nullptr;
@@ -1239,34 +1189,29 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
         }
     }
 
-    ptrdiff_t n_bkt[4] = {0, 0, 0, 0};
+    LocalNodeOrder order(rank, size);
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) {
             continue;
         }
         const int sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        n_bkt[node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i])]++;
+        order.count(coarse_owner[i], sh, c_uo[i]);
     }
     if (nxedge > 0) {
-        count_entity_nodes(n_edge_uniq, nxedge, edge_owner, edge_shared, edge_uo, edge_ua, rank, n_bkt);
+        count_entity_nodes(n_edge_uniq, nxedge, edge_owner, edge_shared, edge_uo, edge_ua, order);
     }
     if (nxf > 0) {
-        count_entity_nodes(n_face_uniq, nxf, face_owner, face_shared, face_uo, face_ua, rank, n_bkt);
+        count_entity_nodes(n_face_uniq, nxf, face_owner, face_shared, face_uo, face_ua, order);
     }
     if (nxvol > 0) {
-        count_entity_nodes(n_e_tot, nxvol, vol_owner, vol_shared, vol_uo, vol_ua, rank, n_bkt);
+        count_entity_nodes(n_e_tot, nxvol, vol_owner, vol_shared, vol_uo, vol_ua, order);
     }
-
-    ptrdiff_t off[5];
-    off[0] = 0;
-    for (int k = 0; k < 4; ++k) {
-        off[k + 1] = off[k] + n_bkt[k];
-    }
-    const ptrdiff_t n_owned  = off[2];
-    const ptrdiff_t n_shared = n_bkt[1];
-    const ptrdiff_t n_ghosts = n_bkt[2];
-    const ptrdiff_t n_aura   = n_bkt[3];
-    const ptrdiff_t n_local  = off[4];
+    order.start();
+    const ptrdiff_t n_owned  = order.n_owned;
+    const ptrdiff_t n_shared = order.n_shared;
+    const ptrdiff_t n_ghosts = order.n_ghosts;
+    const ptrdiff_t n_aura   = order.n_aura;
+    const ptrdiff_t n_local  = order.n_local;
     if (n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max()) {
         // Ends the job: a rank returning alone would leave the others in the collectives below.
         SMESH_ERROR("to_semistructured: local SS node count exceeds idx_t\n");
@@ -1286,14 +1231,12 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
     idx_t *face_ss   = (nxf > 0) ? (idx_t *)SMESH_ALLOC((size_t)n_face_uniq * (size_t)nxf * sizeof(idx_t)) : nullptr;
     idx_t *vol_ss    = (nxvol > 0) ? (idx_t *)SMESH_ALLOC((size_t)n_e_tot * (size_t)nxvol * sizeof(idx_t)) : nullptr;
 
-    ptrdiff_t cur[4] = {off[0], off[1], off[2], off[3]};
     for (ptrdiff_t i = 0; i < n_coarse_local; ++i) {
         if (!c_uo[i] && !c_ua[i]) {
             continue;
         }
         const int       sh = (i >= n_coarse_ons && i < n_coarse_owned) ? 1 : 0;
-        const int       b  = node_bucket(rank, coarse_owner[i], sh, c_uo[i], c_ua[i]);
-        const ptrdiff_t w  = cur[b]++;
+        const ptrdiff_t w  = order.place(coarse_owner[i], sh, c_uo[i]);
         nmap[w]            = coarse_nmap[i];
         nown[w]            = coarse_owner[i];
         corner_ss[i]       = (idx_t)w;
@@ -1323,7 +1266,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
         } else {
             fill_flat_node_gids(n_edge_uniq, nxedge, edge_base, edge_gid, edge_node_gid);
         }
-        pack_entity_nodes(n_edge_uniq, nxedge, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, rank, cur, nmap, nown, edge_ss);
+        pack_entity_nodes(n_edge_uniq, nxedge, edge_node_gid, edge_owner, edge_shared, edge_uo, edge_ua, order, nmap, nown, edge_ss);
     }
     if (nxf > 0) {
         if (hierarchical_ordering) {
@@ -1343,7 +1286,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
         } else {
             fill_flat_node_gids(n_face_uniq, nxf, face_base, face_gid, face_node_gid);
         }
-        pack_entity_nodes(n_face_uniq, nxf, face_node_gid, face_owner, face_shared, face_uo, face_ua, rank, cur, nmap, nown, face_ss);
+        pack_entity_nodes(n_face_uniq, nxf, face_node_gid, face_owner, face_shared, face_uo, face_ua, order, nmap, nown, face_ss);
     }
     if (nxvol > 0) {
         if (hierarchical_ordering) {
@@ -1363,7 +1306,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
         } else {
             fill_flat_node_gids(n_e_tot, nxvol, vol_base, vol_gid, vol_node_gid);
         }
-        pack_entity_nodes(n_e_tot, nxvol, vol_node_gid, vol_owner, vol_shared, vol_uo, vol_ua, rank, cur, nmap, nown, vol_ss);
+        pack_entity_nodes(n_e_tot, nxvol, vol_node_gid, vol_owner, vol_shared, vol_uo, vol_ua, order, nmap, nown, vol_ss);
     }
     SMESH_FREE(edge_node_gid);
     SMESH_FREE(face_node_gid);
