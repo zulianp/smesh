@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -57,7 +58,8 @@ namespace {
         std::vector<double> p(static_cast<size_t>(nf * nc)), r(static_cast<size_t>(nf * nc));
         for (ptrdiff_t j = 0; j < nc; ++j) {
             std::fill(x.begin(), x.end(), 0);
-            std::fill(y.begin(), y.end(), 0);
+            // What is there before does not count
+            std::fill(y.begin(), y.end(), std::numeric_limits<real_t>::quiet_NaN());
             x[static_cast<size_t>(j)] = 1;
             SMESH_TEST_EQ(prolongate(*coarse, *fine, interface.get(), x.data(), y.data()), SMESH_SUCCESS);
             for (ptrdiff_t i = 0; i < nf; ++i) p[static_cast<size_t>(i * nc + j)] = y[static_cast<size_t>(i)];
@@ -76,7 +78,8 @@ namespace {
             double difference = 0, sum = 0;
             for (ptrdiff_t j = 0; j < nc; ++j) {
                 const size_t k = static_cast<size_t>(i * nc + j);
-                difference     = std::max(difference, std::abs(p[k] - r[k]));
+                const double d = std::abs(p[k] - r[k]);
+                difference     = d <= difference ? difference : (std::isfinite(d) ? d : 1e30);
                 sum += r[k];
             }
             differ += difference > 1e-6;
@@ -100,12 +103,24 @@ namespace {
 static int test_hex8() { return check_levels("hex8", Mesh::create_hex8_cube(Communicator::self(), 2, 2, 2)); }
 static int test_tet4() { return check_levels("tet4", Mesh::create_tet4_cube(Communicator::self(), 2, 2, 2)); }
 static int test_hex8_and_tet4() { return check_levels("hex8 and tet4", Mesh::create_hex8_tet4_cube(Communicator::self(), 2, 2, 2)); }
+/// The first block does not have all the nodes that hexahedra and tetrahedra have in common.
+static int test_two_blocks_of_tet4_and_hex8() {
+    auto mesh = Mesh::create_hex8_tet4_cube(Communicator::self(), 2, 2, 2);
+    auto part = create_host_buffer<element_idx_t>(static_cast<size_t>(mesh->n_elements(1) / 2));
+    for (size_t i = 0; i < part->size(); ++i) part->data()[i] = static_cast<element_idx_t>(i);
+    SMESH_TEST_EQ(mesh->split_block(part, "part", 1), SMESH_SUCCESS);
+    auto hex = mesh->block(0);
+    mesh->remove_block(0);
+    mesh->add_block(hex);
+    return check_levels("two blocks of tet4 and hex8", mesh);
+}
 
 int main(int argc, char *argv[]) {
     SMESH_UNIT_TEST_INIT(argc, argv);
     SMESH_RUN_TEST(test_hex8);
     SMESH_RUN_TEST(test_tet4);
     SMESH_RUN_TEST(test_hex8_and_tet4);
+    SMESH_RUN_TEST(test_two_blocks_of_tet4_and_hex8);
     SMESH_UNIT_TEST_FINALIZE();
     return SMESH_UNIT_TEST_ERR();
 }

@@ -584,6 +584,10 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
     const ptrdiff_t n_ghosts = order.n_ghosts;
     const ptrdiff_t n_aura   = order.n_aura;
     const ptrdiff_t n_local  = order.n_local;
+    if (n_local > (ptrdiff_t)std::numeric_limits<idx_t>::max()) {
+        // Ends the job: a rank returning alone would leave the others in the collectives below.
+        SMESH_ERROR("to_semistructured: local SS node count exceeds idx_t\n");
+    }
 
     auto         node_mapping = create_host_buffer<large_idx_t>((size_t)n_local);
     auto         node_owner   = create_host_buffer<int>((size_t)n_local);
@@ -795,6 +799,7 @@ std::shared_ptr<Mesh> to_semistructured_distributed_hex_dominant(const int      
         auto ss_block = std::make_shared<Mesh::Block>();
         ss_block->set_name(coarse_block->name());
         ss_block->set_element_type(semistructured_type(f, level));
+        ss_block->inherit_geom_map(coarse_block->geom_map());
         ss_block->set_elements(ss_elems);
         ss_block->set_distributed_elements(coarse_block->n_elements_owned(),
                                            coarse_block->n_elements_shared(),

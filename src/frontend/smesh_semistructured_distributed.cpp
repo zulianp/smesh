@@ -665,7 +665,16 @@ std::shared_ptr<Mesh> to_semistructured_distributed(const int                   
         fprintf(stderr, "to_semistructured: mixed-family semistructured conversion is not implemented\n");
         return nullptr;
     }
-    if (has_hex + has_tet + has_wedge + has_pyramid > 1) {
+    int cut_sides = 0;
+    if ((has_wedge || has_pyramid) && has_hex + has_tet + has_wedge + has_pyramid == 1) {
+        CutQuads cut;
+        if (find_cut_quads(*mesh, cut) != SMESH_SUCCESS) {
+            return nullptr;
+        }
+        cut_sides = has_cut_quads(cut);
+        SMESH_MPI_CATCH(MPI_Allreduce(MPI_IN_PLACE, &cut_sides, 1, MPI_INT, MPI_MAX, mesh->comm()->get()));
+    }
+    if (has_hex + has_tet + has_wedge + has_pyramid > 1 || cut_sides) {
         if (use_GLL) {
             fprintf(stderr, "to_semistructured: GLL nodes are not implemented for mixed HEX-dominant SS\n");
             return nullptr;

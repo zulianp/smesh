@@ -8,6 +8,7 @@
 #include "smesh_mesh.hpp"
 #include "smesh_read.hpp"
 #include "smesh_refine.hpp"
+#include "smesh_refined_sets.hpp"
 #include "smesh_semistructured.hpp"
 #include "smesh_side_claims.hpp"
 #include "smesh_sidesets.hpp"
@@ -395,8 +396,11 @@ namespace smesh {
         return sidesets;
     }
 
+    /// `same_on_all_ranks`: the parts are the same on every rank, which all ranks have to call. Otherwise a rank
+    /// has those of its own sides.
     static int split_mixed_arity_into(const std::shared_ptr<Mesh>    &mesh,
                                       const std::shared_ptr<Sideset> &sideset,
+                                      const bool                      same_on_all_ranks,
                                       std::shared_ptr<Sideset>       *parts) {
         if (!mesh || !sideset) {
             return 0;
@@ -424,7 +428,9 @@ namespace smesh {
         // so the collectives each part takes (writing it, a mesh made from it) stay in step on a
         // rank that sees only one kind, or none.
         int has_kind[2] = {n_tri > 0, n_quad > 0};
-        mesh->comm()->max(has_kind, 2, SMESH_INT32);
+        if (same_on_all_ranks) {
+            mesh->comm()->max(has_kind, 2, SMESH_INT32);
+        }
 
         int n_parts = 0;
         for (int want_tri = 1; want_tri >= 0; --want_tri) {
@@ -458,7 +464,7 @@ namespace smesh {
     std::vector<std::shared_ptr<Sideset>> split_mixed_arity_sideset(const std::shared_ptr<Mesh>    &mesh,
                                                                     const std::shared_ptr<Sideset> &sideset) {
         std::shared_ptr<Sideset> parts[2];
-        const int                n = split_mixed_arity_into(mesh, sideset, parts);
+        const int                n = split_mixed_arity_into(mesh, sideset, true, parts);
         std::vector<std::shared_ptr<Sideset>> out;
         out.reserve((size_t)n);
         for (int i = 0; i < n; ++i) {
@@ -1224,8 +1230,8 @@ namespace smesh {
             SMESH_ERROR("map_sideset_through_refine: null argument\n");
             return nullptr;
         }
-        const block_idx_t bid          = coarse_ss->block_id();
-        auto              coarse_block = coarse_mesh->block(bid);
+        const block_idx_t bid          = refined_block(*coarse_mesh, *fine_mesh, coarse_ss->block_id());
+        auto              coarse_block = coarse_mesh->block(coarse_ss->block_id());
         auto              fine_block   = fine_mesh->block(bid);
         if (!coarse_block || !fine_block) {
             SMESH_ERROR("map_sideset_through_refine: missing block %d\n", static_cast<int>(bid));
@@ -1237,8 +1243,12 @@ namespace smesh {
         const ptrdiff_t     n_coarse    = coarse_block->n_elements();
         const ptrdiff_t     n_fine      = fine_block->n_elements();
         if (n_coarse <= 0) {
-            SMESH_ERROR("map_sideset_through_refine: empty coarse block\n");
-            return nullptr;
+            // As on a rank with nothing of the block
+            return Sideset::create(fine_mesh->comm(),
+                                   create_host_buffer<element_idx_t>(0),
+                                   create_host_buffer<i16>(0),
+                                   bid,
+                                   fine_mesh->comm()->size() > 1 ? fine_block->element_mapping() : nullptr);
         }
 
         ptrdiff_t factor = 0;
@@ -1422,6 +1432,31 @@ namespace smesh {
                 }
             }
             n_out = w;
+        } else if (coarse_type == TET4 && fine_type == TET4 && tet4_children_of_lattice(*coarse_mesh)) {
+            int L = 1;
+            while ((ptrdiff_t)L * (ptrdiff_t)L * (ptrdiff_t)L < factor) {
+                ++L;
+            }
+            if ((ptrdiff_t)L * (ptrdiff_t)L * (ptrdiff_t)L != factor) {
+                return unsupported();
+            }
+            const LatticeTet4 children(L);
+            n_out                  = n_ss * (ptrdiff_t)children.side[0].size();
+            out_p                  = create_host_buffer<element_idx_t>((size_t)n_out);
+            out_l                  = create_host_buffer<i16>((size_t)n_out);
+            element_idx_t *d_out_p = n_out > 0 ? out_p->data() : nullptr;
+            i16           *d_out_l = n_out > 0 ? out_l->data() : nullptr;
+            ptrdiff_t      w       = 0;
+            for (ptrdiff_t i = 0; i < n_ss; ++i) {
+                if (cp[i] < 0 || (ptrdiff_t)cp[i] >= n_coarse || cl[i] < 0 || cl[i] > 3) {
+                    SMESH_ERROR("map_sideset_through_refine: parent or lfi out of range\n");
+                    return nullptr;
+                }
+                for (const auto &place : children.side[cl[i]]) {
+                    d_out_p[w]   = (element_idx_t)((ptrdiff_t)cp[i] * factor + place.child);
+                    d_out_l[w++] = (i16)place.local;
+                }
+            }
         } else if (coarse_type == TET4 && fine_type == TET4) {
             if (factor <= 0) {
                 return unsupported();
@@ -2062,8 +2097,10 @@ namespace smesh {
             if (!ss || ss->size() == 0) {
                 continue;
             }
-            auto parts = split_mixed_arity_sideset(mesh, ss);
-            for (size_t pi = 0; pi < parts.size(); ++pi) {
+            // Not on the ranks without sides
+            std::shared_ptr<Sideset> parts[2];
+            const int                n_parts = split_mixed_arity_into(mesh, ss, false, parts);
+            for (int pi = 0; pi < n_parts; ++pi) {
                 const auto &part = parts[pi];
                 if (!part || part->size() == 0) {
                     continue;

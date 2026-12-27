@@ -10,16 +10,6 @@
 
 namespace smesh {
 
-/// Where triangles of other elements lie on quadrilateral sides, from the half-face tables.
-template <typename idx_t>
-int ssmixed_hex_dominant_cut_quads(
-        const ptrdiff_t                                                               n_blocks,
-        const enum ElemType *const                                                    block_types,
-        const ptrdiff_t *const                                                        n_elements,
-        const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT *const SMESH_RESTRICT m_elements,
-        const element_idx_t *const *const                                             hft,
-        CutQuads                                                                     &cut);
-
 /// Mesh-wide unique SS numbering for blocks of HEX8, TET4, WEDGE6 and PYRAMID5. Elements that meet at an
 /// edge or a side have the same ids there, also where two triangles meet a quadrilateral (`cut`). The ids
 /// inside the elements stay family-local.

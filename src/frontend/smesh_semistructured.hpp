@@ -61,6 +61,11 @@ namespace smesh {
     /// PYRAMID and TET SS are rejected (no pyramid explode; TET would be Kuhn, not Bey).
     std::shared_ptr<Mesh> ss_to_linear(const std::shared_ptr<Mesh> &ss);
 
+    /// ss_to_linear(mesh)->node_to_node_graph() for a mesh of these blocks, without the micro elements: from the graph
+    /// of one macro element per block. Null if a block is not semi-structured.
+    std::shared_ptr<Mesh::NodeToNodeGraph> ss_node_to_node_graph(const std::vector<std::shared_ptr<Mesh::Block>> &blocks,
+                                                                 const ptrdiff_t                                  n_nodes);
+
     /// Linear type after exploding a QUAD SS block (QUADSHELL* stays QUADSHELL4).
     inline enum ElemType ssquad_linear_type(const enum ElemType ss_type) {
         if (!is_quad_ss_family(ss_type)) {

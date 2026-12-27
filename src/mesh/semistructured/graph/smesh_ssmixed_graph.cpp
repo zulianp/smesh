@@ -5,13 +5,6 @@
 namespace smesh {
 
 #define SMESH_EXPLICIT_INSTANTIATE_SSMIXED(IDX_T)                                                          \
-    template int ssmixed_hex_dominant_cut_quads<IDX_T>(                                                    \
-            const ptrdiff_t,                                                                               \
-            const enum ElemType *const,                                                                    \
-            const ptrdiff_t *const,                                                                        \
-            const IDX_T *const SMESH_RESTRICT *const SMESH_RESTRICT *const SMESH_RESTRICT,                 \
-            const element_idx_t *const *const,                                                             \
-            CutQuads &);                                                                                   \
     template void ssmixed_hex_dominant_cut_points<IDX_T, geom_t>(                                          \
             const int,                                                                                     \
             const ptrdiff_t,                                                                               \

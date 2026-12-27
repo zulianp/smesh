@@ -9,7 +9,9 @@
 #include "smesh_glob.hpp"
 #include "smesh_mesh.hpp"
 #include "smesh_read.hpp"
+#include "smesh_refined_sets.hpp"
 #include "smesh_sshex8.hpp"
+#include "smesh_sspyramid.hpp"
 #include "smesh_ssquad4.hpp"
 #include "smesh_sswedge.hpp"
 #include "smesh_tracer.hpp"
@@ -425,6 +427,24 @@ namespace smesh {
         return els[vtk[dx + 2 * dy]][e * (ptrdiff_t)(L * L) + (ptrdiff_t)le];
     }
 
+    /// Of the pyramids alone, which have all the nodes of the lattice below the apex
+    static idx_t pyramid_exploded_lattice_node(const int         L,
+                                               idx_t *const     *els,
+                                               const ptrdiff_t   e,
+                                               const int         x,
+                                               const int         y,
+                                               const int         z) {
+        int le = 0;
+        for (int k = 0; k < z; ++k) {
+            le += (L - k) * (L - k) + (L - k - 1) * (L - k - 1);
+        }
+        const int        s  = L - z;
+        const int        xi = x < s ? x : s - 1;
+        const int        yi = y < s ? y : s - 1;
+        static const int vtk[4] = {0, 1, 3, 2};
+        return els[vtk[(x - xi) + 2 * (y - yi)]][e * (ptrdiff_t)sspyramid_n_pyr(L) + (ptrdiff_t)(le + yi * s + xi)];
+    }
+
     static void insert_p_edge_mids(const std::shared_ptr<Mesh> &fine, uint8_t *mask, const ptrdiff_t n_fine) {
         for (size_t b = 0; b < fine->n_blocks(); ++b) {
             auto            block = fine->block(b);
@@ -462,10 +482,9 @@ namespace smesh {
                                               const idx_t                 *c2f,
                                               uint8_t                     *mask,
                                               const ptrdiff_t              n_fine) {
-        const size_t n_blocks = std::min(coarse->n_blocks(), fine->n_blocks());
-        for (size_t b = 0; b < n_blocks; ++b) {
+        for (size_t b = 0; b < coarse->n_blocks(); ++b) {
             auto                  cb = coarse->block(b);
-            auto                  fb = fine->block(b);
+            auto                  fb = fine->block(refined_block(*coarse, *fine, static_cast<block_idx_t>(b)));
             const enum ElemType   ct = cb->element_type();
             const enum ElemType   ft = fb->element_type();
             const ptrdiff_t       n_c = cb->n_elements();
@@ -618,10 +637,9 @@ namespace smesh {
                                       const idx_t                 *c2f,
                                       uint8_t                     *mask,
                                       const ptrdiff_t              n_fine) {
-        const size_t n_blocks = std::min(coarse->n_blocks(), fine->n_blocks());
-        for (size_t b = 0; b < n_blocks; ++b) {
+        for (size_t b = 0; b < coarse->n_blocks(); ++b) {
             auto                cb = coarse->block(b);
-            auto                fb = fine->block(b);
+            auto                fb = fine->block(refined_block(*coarse, *fine, static_cast<block_idx_t>(b)));
             const enum ElemType ct = cb->element_type();
             const enum ElemType ft = fb->element_type();
             if (ct != ft) {
@@ -631,7 +649,59 @@ namespace smesh {
             const ptrdiff_t n_f = fb->n_elements();
             auto            csoa = cb->elements()->data();
             auto            fsoa = fb->elements()->data();
-            if (ct == TET4 && n_f == n_c * 8) {
+            const auto both_in_set = [&](const ptrdiff_t e, const int i, const int j) {
+                const idx_t a = c2f[csoa[i][e]];
+                const idx_t b = c2f[csoa[j][e]];
+                return a >= 0 && b >= 0 && (ptrdiff_t)a < n_fine && (ptrdiff_t)b < n_fine && mask[a] && mask[b];
+            };
+            LocalEdgeTable edges;
+            if (ct == PYRAMID5) {
+                int L = 1;
+                while (n_c * (ptrdiff_t)sspyramid_n_pyr(L) < n_f) {
+                    ++L;
+                }
+                if (n_c == 0 || n_f != n_c * (ptrdiff_t)sspyramid_n_pyr(L)) {
+                    continue;
+                }
+                edges.fill(PYRAMID5);
+                static const int corner[5][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}};
+                for (ptrdiff_t e = 0; e < n_c; ++e) {
+                    for (int ed = 0; ed < elem_num_edges(PYRAMID5); ++ed) {
+                        if (!both_in_set(e, edges(ed, 0), edges(ed, 1))) {
+                            continue;
+                        }
+                        const int *const a = corner[edges(ed, 0)];
+                        const int *const b = corner[edges(ed, 1)];
+                        for (int i = 1; i < L; ++i) {
+                            mark_if_local(mask,
+                                          n_fine,
+                                          pyramid_exploded_lattice_node(L,
+                                                                        fsoa,
+                                                                        e,
+                                                                        a[0] * (L - i) + b[0] * i,
+                                                                        a[1] * (L - i) + b[1] * i,
+                                                                        a[2] * (L - i) + b[2] * i));
+                        }
+                    }
+                }
+            } else if (ct == TET4 && tet4_children_of_lattice(*coarse)) {
+                const int L = n_c > 0 ? exact_int_root(n_f / n_c, 3) : 0;
+                if (L < 2 || n_f != n_c * (ptrdiff_t)L * L * L) {
+                    continue;
+                }
+                edges.fill(TET4);
+                const LatticeTet4 children(L);
+                for (ptrdiff_t e = 0; e < n_c; ++e) {
+                    for (int ed = 0; ed < 6; ++ed) {
+                        if (!both_in_set(e, edges(ed, 0), edges(ed, 1))) {
+                            continue;
+                        }
+                        for (const auto &place : children.edge_node[ed]) {
+                            mark_if_local(mask, n_fine, fsoa[place.local][e * L * L * L + place.child]);
+                        }
+                    }
+                }
+            } else if (ct == TET4 && n_f == n_c * 8) {
                 for (ptrdiff_t e = 0; e < n_c; ++e) {
                     const ptrdiff_t base = e * 8;
                     const idx_t     a0   = c2f[csoa[0][e]];

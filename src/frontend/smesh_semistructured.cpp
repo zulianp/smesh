@@ -2,6 +2,7 @@
 #include "smesh_alloc.hpp"
 
 // STL
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -11,6 +12,8 @@
 #include "smesh_device_buffer.hpp"
 #include "smesh_glob.hpp"
 #include "smesh_line_quadrature.hpp"
+#include "smesh_neighbor_buffers.hpp"
+#include "smesh_sort.hpp"
 #include "smesh_sshex8.hpp"
 #include "smesh_sshex8_graph.hpp"
 #include "smesh_sshex8_mesh.hpp"
@@ -29,6 +32,7 @@
 #include "smesh_sswedge.hpp"
 #include "smesh_sswedge_graph.hpp"
 #include "smesh_sswedge_mesh.hpp"
+#include "smesh_tet4_split.hpp"
 #include "smesh_tracer.hpp"
 
 namespace smesh {
@@ -213,7 +217,7 @@ namespace smesh {
                 memcpy(elements->data()[k], block->elements()->data()[corners[k]], (size_t)n * sizeof(idx_t));
             }
             block->set_elements(elements);
-            block->set_element_type(family);
+            block->set_element_type(family == QUAD4 ? ssquad_linear_type(type) : family);
         }
         return linear;
     }
@@ -235,7 +239,7 @@ namespace smesh {
             return to_semistructured_distributed(level, mesh, use_GLL, hiearchical_ordering);
         }
 
-        if (mesh->n_blocks() == 1) {
+        if (mesh->n_blocks() == 1 && !is_wedge_ss_family(mesh->element_type(0)) && !is_pyramid_ss_family(mesh->element_type(0))) {
             auto              block  = mesh->block(0);
             const enum ElemType family = ss_source_family(block->element_type());
 
@@ -337,86 +341,6 @@ namespace smesh {
                                     elements->data(),
                                     macro_p,
                                     p->data());
-                return std::make_shared<Mesh>(mesh->comm(), blocks, p);
-            }
-
-            if (family == WEDGE6) {
-                if (use_GLL) {
-                    fprintf(stderr, "to_semistructured: GLL nodes are not implemented for WEDGE SS\n");
-                    return nullptr;
-                }
-                if (block->n_nodes_per_element() != 6) {
-                    fprintf(stderr,
-                            "to_semistructured: WEDGE family block '%s' does not have 6 nodes per element\n",
-                            block->name().c_str());
-                    return nullptr;
-                }
-
-                auto default_block = std::make_shared<Mesh::Block>();
-                default_block->set_name(block->name());
-                enum ElemType element_type = semistructured_type(WEDGE6, level);
-                default_block->set_element_type(element_type);
-                default_block->inherit_geom_map(block->geom_map());
-                const int nxe      = sswedge_nxe(level);
-                auto      elements = create_host_buffer<idx_t>(nxe, mesh->n_elements());
-                ptrdiff_t n_unique_nodes{-1};
-                ptrdiff_t interior_start{-1};
-                sswedge_generate_elements(level,
-                                          mesh->n_elements(),
-                                          mesh->n_nodes(),
-                                          mesh->elements(0)->data(),
-                                          elements->data(),
-                                          &n_unique_nodes,
-                                          &interior_start);
-                default_block->set_elements(elements);
-                std::vector<std::shared_ptr<Mesh::Block>> blocks;
-                blocks.push_back(default_block);
-                if (hiearchical_ordering) {
-                    semistructured_hierarchical_renumbering(element_type, level, n_unique_nodes, elements, true);
-                }
-                auto p       = smesh::create_host_buffer<geom_t>(mesh->spatial_dimension(), n_unique_nodes);
-                auto macro_p = mesh->points()->data();
-                sswedge_fill_points(level, mesh->n_elements(), elements->data(), macro_p, p->data());
-                return std::make_shared<Mesh>(mesh->comm(), blocks, p);
-            }
-
-            if (family == PYRAMID5) {
-                if (use_GLL) {
-                    fprintf(stderr, "to_semistructured: GLL nodes are not implemented for PYRAMID SS\n");
-                    return nullptr;
-                }
-                if (block->n_nodes_per_element() != 5) {
-                    fprintf(stderr,
-                            "to_semistructured: PYRAMID family block '%s' does not have 5 nodes per element\n",
-                            block->name().c_str());
-                    return nullptr;
-                }
-
-                auto default_block = std::make_shared<Mesh::Block>();
-                default_block->set_name(block->name());
-                enum ElemType element_type = semistructured_type(PYRAMID5, level);
-                default_block->set_element_type(element_type);
-                default_block->inherit_geom_map(block->geom_map());
-                const int nxe      = sspyramid_nxe(level);
-                auto      elements = create_host_buffer<idx_t>(nxe, mesh->n_elements());
-                ptrdiff_t n_unique_nodes{-1};
-                ptrdiff_t interior_start{-1};
-                sspyramid_generate_elements(level,
-                                            mesh->n_elements(),
-                                            mesh->n_nodes(),
-                                            mesh->elements(0)->data(),
-                                            elements->data(),
-                                            &n_unique_nodes,
-                                            &interior_start);
-                default_block->set_elements(elements);
-                std::vector<std::shared_ptr<Mesh::Block>> blocks;
-                blocks.push_back(default_block);
-                if (hiearchical_ordering) {
-                    semistructured_hierarchical_renumbering(element_type, level, n_unique_nodes, elements, true);
-                }
-                auto p       = smesh::create_host_buffer<geom_t>(mesh->spatial_dimension(), n_unique_nodes);
-                auto macro_p = mesh->points()->data();
-                sspyramid_fill_points(level, mesh->n_elements(), elements->data(), macro_p, p->data());
                 return std::make_shared<Mesh>(mesh->comm(), blocks, p);
             }
 
@@ -608,7 +532,17 @@ namespace smesh {
             return nullptr;
         }
 
-        if (has_hex + has_tet + has_wedge + has_pyramid > 1) {
+        // Where triangles lie on quadrilateral sides the elements have nodes in common, also if all are prisms or pyramids
+        CutQuads cut;
+        if ((has_wedge || has_pyramid || has_hex + has_tet > 1) && find_cut_quads(*mesh, cut) != SMESH_SUCCESS) {
+            return nullptr;
+        }
+        const auto neighbor_blocks = [&](const ptrdiff_t b) {
+            return mesh->n_blocks() > 1 ? mesh->half_face_neighbor_block(static_cast<block_idx_t>(b))
+                                        : create_host_buffer<block_idx_t>(mesh->half_face_table(0)->size());
+        };
+
+        if (has_hex + has_tet + has_wedge + has_pyramid > 1 || has_cut_quads(cut)) {
             if (use_GLL) {
                 fprintf(stderr, "to_semistructured: GLL nodes are not implemented for mixed HEX-dominant SS\n");
                 return nullptr;
@@ -668,17 +602,12 @@ namespace smesh {
                 ss_block->set_elements(ss_elems);
                 ss_blocks[bi] = ss_block;
                 hft_keep[bi]  = mesh->half_face_table(static_cast<block_idx_t>(b));
-                hnbb_keep[bi] = mesh->half_face_neighbor_block(static_cast<block_idx_t>(b));
+                hnbb_keep[bi] = neighbor_blocks(b);
                 hft[bi]       = hft_keep[bi]->data();
                 hnbb[bi]      = hnbb_keep[bi]->data();
             }
             ptrdiff_t n_unique_nodes{-1};
             ptrdiff_t interior_start{-1};
-            CutQuads  cut;
-            if (ssmixed_hex_dominant_cut_quads(
-                        n_blocks, block_types.data(), n_e.data(), coarse_soa.data(), hft.data(), cut) != SMESH_SUCCESS) {
-                return nullptr;
-            }
             ssmixed_hex_dominant_generate_elements_blocks(level,
                                                           n_blocks,
                                                           block_types.data(),
@@ -762,7 +691,7 @@ namespace smesh {
                 ss_block->set_elements(ss_elems);
                 ss_blocks[bi] = ss_block;
                 hft_keep[bi]  = mesh->half_face_table(static_cast<block_idx_t>(b));
-                hnbb_keep[bi] = mesh->half_face_neighbor_block(static_cast<block_idx_t>(b));
+                hnbb_keep[bi] = neighbor_blocks(b);
                 hft[bi]       = hft_keep[bi]->data();
                 hnbb[bi]      = hnbb_keep[bi]->data();
             }
@@ -837,7 +766,7 @@ namespace smesh {
                 ss_block->set_elements(ss_elems);
                 ss_blocks[bi] = ss_block;
                 hft_keep[bi]  = mesh->half_face_table(static_cast<block_idx_t>(b));
-                hnbb_keep[bi] = mesh->half_face_neighbor_block(static_cast<block_idx_t>(b));
+                hnbb_keep[bi] = neighbor_blocks(b);
                 hft[bi]       = hft_keep[bi]->data();
                 hnbb[bi]      = hnbb_keep[bi]->data();
             }
@@ -1449,6 +1378,112 @@ namespace smesh {
             default:
                 return SMESH_FAILURE;
         }
+    }
+
+    std::shared_ptr<Mesh::NodeToNodeGraph> ss_node_to_node_graph(const std::vector<std::shared_ptr<Mesh::Block>> &blocks,
+                                                                 const ptrdiff_t                                  n_nodes) {
+        SMESH_TRACE_SCOPE("ss_node_to_node_graph");
+
+        // The rows of the blocks' elements one after the other, and which of them a row is coupled to
+        ptrdiff_t n_rows = 0;
+        for (const auto &block : blocks) n_rows += block->n_nodes_per_element();
+        std::vector<const idx_t *>                          rows(n_rows);
+        auto                                                couple = create_host_buffer<i32>(n_rows + 1);
+        std::vector<std::shared_ptr<Mesh::NodeToNodeGraph>> of_one;
+        ptrdiff_t                                           n_couples = 0, row = 0;
+        int                                                 max_couples = 0;
+        for (const auto &block : blocks) {
+            const int nxe = block->n_nodes_per_element();
+            auto      one = create_host_buffer<idx_t>(nxe, 1);
+            for (int l = 0; l < nxe; ++l) one->data()[l][0] = static_cast<idx_t>(l);
+            std::vector<std::shared_ptr<Mesh::Block>> macro{std::make_shared<Mesh::Block>("macro", block->element_type(), one)};
+            auto linear = ss_to_linear(std::make_shared<Mesh>(Communicator::self(), macro, create_host_buffer<geom_t>(3, nxe)));
+            if (!linear) return nullptr;
+            of_one.push_back(linear->node_to_node_graph());
+            const count_t *const ptr = of_one.back()->rowptr()->data();
+            for (int l = 0; l < nxe; ++l, ++row) {
+                rows[row]               = block->elements()->data()[l];
+                couple->data()[row + 1] = static_cast<i32>(n_couples + ptr[l + 1]);
+                max_couples             = std::max(max_couples, static_cast<int>(ptr[l + 1] - ptr[l]));
+            }
+            n_couples += ptr[nxe];
+        }
+        auto coupled = create_host_buffer<i32>(n_couples);
+        n_couples = row = 0;
+        for (size_t b = 0; b < blocks.size(); ++b) {
+            const auto &idx = of_one[b]->colidx();
+            for (size_t k = 0; k < idx->size(); ++k) coupled->data()[n_couples++] = static_cast<i32>(row + idx->data()[k]);
+            row += blocks[b]->n_nodes_per_element();
+        }
+
+        // The macro elements at each node, and the row it is in
+        auto           begin = create_host_buffer<count_t>(n_nodes + 1);
+        count_t *const at    = begin->data();
+        row                  = 0;
+        for (const auto &block : blocks) {
+            const int       nxe = block->n_nodes_per_element();
+            const ptrdiff_t n   = block->n_elements();
+#pragma omp parallel for collapse(2)
+            for (int l = 0; l < nxe; ++l) {
+                for (ptrdiff_t e = 0; e < n; ++e) {
+#pragma omp atomic update
+                    at[rows[row + l][e]]++;
+                }
+            }
+            row += nxe;
+        }
+        count_t n_places = 0;
+        for (ptrdiff_t i = 0; i <= n_nodes; ++i) at[i] = n_places += at[i];  // the end of each, filled from there
+        auto element = create_host_buffer<element_idx_t>(n_places);
+        auto place   = create_host_buffer<i32>(n_places);
+        row          = 0;
+        for (const auto &block : blocks) {
+            const int       nxe = block->n_nodes_per_element();
+            const ptrdiff_t n   = block->n_elements();
+#pragma omp parallel for collapse(2)
+            for (int l = 0; l < nxe; ++l) {
+                for (ptrdiff_t e = 0; e < n; ++e) {
+                    count_t k;
+#pragma omp atomic capture
+                    k = --at[rows[row + l][e]];
+                    element->data()[k] = static_cast<element_idx_t>(e);
+                    place->data()[k]   = static_cast<i32>(row + l);
+                }
+            }
+            row += nxe;
+        }
+
+        const NeighborBuffers<idx_t> buffers(n_nodes, at, max_couples);
+        auto                         rowptr = create_host_buffer<count_t>(n_nodes + 1);
+        SharedBuffer<idx_t>          colidx;
+        for (const bool counted : {false, true}) {
+#pragma omp parallel
+            {
+                idx_t *const neighbors = buffers.local();
+#pragma omp for
+                for (ptrdiff_t i = 0; i < n_nodes; ++i) {
+                    idx_t n = 0;
+                    for (count_t k = at[i]; k < at[i + 1]; ++k) {
+                        const ptrdiff_t e  = element->data()[k];
+                        const i32       to = couple->data()[place->data()[k] + 1];
+                        for (i32 c = couple->data()[place->data()[k]]; c < to; ++c) {
+                            neighbors[n++] = rows[coupled->data()[c]][e];
+                        }
+                    }
+                    n = static_cast<idx_t>(sort_and_unique(neighbors, n));
+                    if (counted) {
+                        std::copy_n(neighbors, n, colidx->data() + rowptr->data()[i]);
+                    } else {
+                        rowptr->data()[i + 1] = n;
+                    }
+                }
+            }
+            if (!counted) {
+                for (ptrdiff_t i = 0; i < n_nodes; ++i) rowptr->data()[i + 1] += rowptr->data()[i];
+                colidx = create_host_buffer<idx_t>(rowptr->data()[n_nodes]);
+            }
+        }
+        return std::make_shared<Mesh::NodeToNodeGraph>(rowptr, colidx);
     }
 
     SharedBuffer<idx_t *> derefine_elements(const enum ElemType          family,

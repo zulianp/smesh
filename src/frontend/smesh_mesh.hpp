@@ -765,6 +765,8 @@ public:
 std::shared_ptr<Mesh> convert_to(const enum ElemType element_type,
                                  const std::shared_ptr<Mesh> &mesh);
 
+struct Tet4Split;
+
 /// Copy block-aligned sidesets, nodesets, edgesets, and parametrizations from
 /// \p src onto a mesh just built by `convert_to`. \p node_old_to_new remaps
 /// nodeset local ids (length \p n_old_nodes); null leaves those ids unchanged.
@@ -773,7 +775,7 @@ int copy_meta_through_convert(const std::shared_ptr<Mesh> &src,
                               const std::shared_ptr<Mesh> &dst,
                               const idx_t *node_old_to_new,
                               ptrdiff_t n_old_nodes,
-                              const std::vector<SharedBuffer<i16>> *splits = nullptr);
+                              const std::vector<Tet4Split> *splits = nullptr);
 /// Whether every block is of HEX8.
 bool has_only_hex8(const Mesh &mesh);
 std::shared_ptr<Mesh> promote_to(const enum ElemType element_type,

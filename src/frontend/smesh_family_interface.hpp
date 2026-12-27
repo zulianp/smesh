@@ -32,7 +32,8 @@ namespace smesh {
             for (ptrdiff_t i = 0; i < n; ++i) {
                 for (int d = 0; d < block_size; ++d) {
                     const T before           = block == 0 ? T(0) : sums[i * block_size + d];
-                    sums[i * block_size + d] = before + count[i] * values[ptrdiff_t(nodes[i]) * block_size + d];
+                    // Where the block has no element it has not written a value
+                    sums[i * block_size + d] = count[i] ? before + count[i] * values[ptrdiff_t(nodes[i]) * block_size + d] : before;
                 }
             }
         }

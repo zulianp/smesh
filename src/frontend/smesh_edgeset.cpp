@@ -10,6 +10,7 @@
 #include "smesh_mesh.hpp"
 #include "smesh_read.hpp"
 #include "smesh_refine.hpp"
+#include "smesh_refined_sets.hpp"
 #include "smesh_tracer.hpp"
 #include "smesh_write.hpp"
 
@@ -464,8 +465,8 @@ namespace smesh {
             SMESH_ERROR("map_edgeset_through_refine: null argument\n");
             return nullptr;
         }
-        const block_idx_t bid          = coarse_es->block_id();
-        auto              coarse_block = coarse_mesh->block(bid);
+        const block_idx_t bid          = refined_block(*coarse_mesh, *fine_mesh, coarse_es->block_id());
+        auto              coarse_block = coarse_mesh->block(coarse_es->block_id());
         auto              fine_block   = fine_mesh->block(bid);
         if (!coarse_block || !fine_block) {
             SMESH_ERROR("map_edgeset_through_refine: missing block %d\n", static_cast<int>(bid));
@@ -477,8 +478,12 @@ namespace smesh {
         const ptrdiff_t     n_coarse    = coarse_block->n_elements();
         const ptrdiff_t     n_fine      = fine_block->n_elements();
         if (n_coarse <= 0) {
-            SMESH_ERROR("map_edgeset_through_refine: empty coarse block\n");
-            return nullptr;
+            // As on a rank with nothing of the block
+            return Edgeset::create(fine_mesh->comm(),
+                                   create_host_buffer<element_idx_t>(0),
+                                   create_host_buffer<i16>(0),
+                                   bid,
+                                   fine_mesh->comm()->size() > 1 ? fine_block->element_mapping() : nullptr);
         }
 
         ptrdiff_t factor = 0;
@@ -763,6 +768,34 @@ namespace smesh {
                 }
             }
             n_out = w;
+            return finish();
+        }
+
+        if (coarse_type == TET4 && fine_type == TET4 && tet4_children_of_lattice(*coarse_mesh)) {
+            int L = 1;
+            while ((ptrdiff_t)L * (ptrdiff_t)L * (ptrdiff_t)L < factor) {
+                ++L;
+            }
+            if ((ptrdiff_t)L * (ptrdiff_t)L * (ptrdiff_t)L != factor) {
+                return unsupported();
+            }
+            const LatticeTet4 children(L);
+            n_out                  = n_es * (ptrdiff_t)children.edge[0].size();
+            out_p                  = create_host_buffer<element_idx_t>((size_t)n_out);
+            out_l                  = create_host_buffer<i16>((size_t)n_out);
+            element_idx_t *d_out_p = n_out > 0 ? out_p->data() : nullptr;
+            i16           *d_out_l = n_out > 0 ? out_l->data() : nullptr;
+            ptrdiff_t      w       = 0;
+            for (ptrdiff_t i = 0; i < n_es; ++i) {
+                if (cp[i] < 0 || (ptrdiff_t)cp[i] >= n_coarse || cl[i] < 0 || cl[i] > 5) {
+                    SMESH_ERROR("map_edgeset_through_refine: parent or lei out of range\n");
+                    return nullptr;
+                }
+                for (const auto &place : children.edge[cl[i]]) {
+                    d_out_p[w]   = (element_idx_t)((ptrdiff_t)cp[i] * factor + place.child);
+                    d_out_l[w++] = (i16)place.local;
+                }
+            }
             return finish();
         }
 

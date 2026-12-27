@@ -1757,7 +1757,10 @@ MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
         return nullptr;
     }
     const int  n_face_centers = all_hex8 ? 6 : 0;
-    const auto child_factor   = [all_hex8](const enum ElemType type) { return all_hex8 ? 24 : tet4_split_size(type); };
+    const auto has_center     = [&](const ptrdiff_t b) { return all_hex8 || splits[(size_t)b].centre; };
+    const auto child_factor   = [&](const ptrdiff_t b) {
+        return all_hex8 ? 24 : tet4_split_size(mesh->element_type((block_idx_t)b), has_center(b));
+    };
 
     const ptrdiff_t    n_coarse_local  = mesh->n_nodes();
     const ptrdiff_t    n_coarse_owned  = dist->n_nodes_owned();
@@ -1770,15 +1773,15 @@ MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
 
     ptrdiff_t n_face_inc = 0;
     ptrdiff_t n_cell_inc = 0;
-    ptrdiff_t n_hex_owned = 0;
+    ptrdiff_t n_cell_owned = 0;
     for (ptrdiff_t b = 0; b < n_blocks; ++b) {
         auto block = mesh->block((size_t)b);
-        if (block->element_type() != HEX8) {
+        if (!has_center(b)) {
             continue;
         }
         n_face_inc += block->n_elements() * n_face_centers;
         n_cell_inc += block->n_elements();
-        n_hex_owned += block->n_elements_owned();
+        n_cell_owned += block->n_elements_owned();
     }
 
     large_idx_t *face_keys = (large_idx_t *)SMESH_ALLOC((size_t)std::max<ptrdiff_t>(n_face_inc, 1) * 4 * sizeof(large_idx_t));
@@ -1796,16 +1799,17 @@ MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
     ptrdiff_t icell = 0;
     for (ptrdiff_t b = 0; b < n_blocks; ++b) {
         auto block = mesh->block((size_t)b);
-        if (block->element_type() != HEX8) {
+        if (!has_center(b)) {
             continue;
         }
-        const ptrdiff_t n_owned = block->n_elements_owned();
-        auto            soa     = block->elements()->data();
+        const ptrdiff_t n_owned   = block->n_elements_owned();
+        const int       n_corners = block->n_nodes_per_element();
+        auto            soa       = block->elements()->data();
         for (ptrdiff_t e = 0; e < block->n_elements(); ++e) {
             const int from_owned = e < n_owned ? 1 : 0;
             idx_t     corner[8];
             for (int d = 0; d < 8; ++d) {
-                corner[d] = soa[d][e];
+                corner[d] = d < n_corners ? soa[d][e] : invalid_idx<idx_t>();
             }
             for (int s = 0; s < n_face_centers; ++s) {
                 const int  *fn = hex8_outward_face_nodes[s];
@@ -1915,12 +1919,12 @@ MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
         return nullptr;
     }
 
-    ptrdiff_t n_hex_owned_sum = 0;
-    if (MPI_Allreduce(&n_hex_owned, &n_hex_owned_sum, 1, mpi_type<ptrdiff_t>(), MPI_SUM, comm->get()) !=
+    ptrdiff_t n_cell_owned_sum = 0;
+    if (MPI_Allreduce(&n_cell_owned, &n_cell_owned_sum, 1, mpi_type<ptrdiff_t>(), MPI_SUM, comm->get()) !=
             MPI_SUCCESS ||
-        n_cells_global != n_hex_owned_sum) {
-        fprintf(stderr, "Conversion to TET4: cell-center count %ld != owned hexes %ld\n",
-                (long)n_cells_global, (long)n_hex_owned_sum);
+        n_cells_global != n_cell_owned_sum) {
+        fprintf(stderr, "Conversion to TET4: cell-center count %ld != owned elements %ld\n",
+                (long)n_cells_global, (long)n_cell_owned_sum);
         SMESH_FREE(face_corners);
         SMESH_FREE(cell_corners);
         SMESH_FREE(face_inc_to_uniq);
@@ -1947,7 +1951,7 @@ MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
     icell = 0;
     for (ptrdiff_t b = 0; b < n_blocks; ++b) {
         auto block = mesh->block((size_t)b);
-        if (block->element_type() != HEX8) {
+        if (!has_center(b)) {
             continue;
         }
         const ptrdiff_t n_owned = block->n_elements_owned();
@@ -2037,7 +2041,6 @@ MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
     }
 
     const geom_t    inv4 = (geom_t)0.25;
-    const geom_t    inv8 = (geom_t)0.125;
     large_idx_t    *face_node_gid = alloc_entity_node_gids(n_face_uniq, 1);
     for (ptrdiff_t u = 0; u < n_face_uniq; ++u) {
         face_node_gid[u] = (large_idx_t)n_coarse_global + face_gid[u];
@@ -2069,10 +2072,11 @@ MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
         const idx_t w = cell_ss[u];
         for (int d = 0; d < sdim; ++d) {
             geom_t acc = 0;
-            for (int k = 0; k < 8; ++k) {
-                acc += coarse_p[d][uniq_cell_corners[u * 8 + k]];
+            int    n   = 0;
+            for (; n < 8 && uniq_cell_corners[u * 8 + n] != invalid_idx<idx_t>(); ++n) {
+                acc += coarse_p[d][uniq_cell_corners[u * 8 + n]];
             }
-            p[d][w] = acc * inv8;
+            p[d][w] = acc / n;
         }
     }
 
@@ -2084,7 +2088,7 @@ MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
     ptrdiff_t n_elem_ghosts = 0;
     for (ptrdiff_t b = 0; b < n_blocks; ++b) {
         auto      block  = mesh->block((size_t)b);
-        const int factor = child_factor(block->element_type());
+        const int factor = child_factor(b);
         if (!any_block) {
             local_fmin = factor;
             local_fmax = factor;
@@ -2115,7 +2119,7 @@ MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
     for (ptrdiff_t b = 0; b < n_blocks; ++b) {
         auto            src    = mesh->block((size_t)b);
         const ptrdiff_t n_e    = src->n_elements();
-        const int       factor = child_factor(src->element_type());
+        const int       factor = child_factor(b);
         auto            soa    = src->elements()->data();
         auto            out    = create_host_buffer<idx_t>(4, (size_t)n_e * (size_t)factor);
         auto            o      = out->data();
@@ -2141,14 +2145,15 @@ MeshTransformsDistributed::convert_to_tet4(const std::shared_ptr<Mesh> &mesh) {
         } else {
             const enum ElemType type      = src->element_type();
             const int           n_corners = src->n_nodes_per_element();
-            const i16 *const    split     = splits[(size_t)b]->data();
+            const i16 *const    split     = splits[(size_t)b].of->data();
+            const bool          centre    = has_center(b);
             for (ptrdiff_t e = 0; e < n_e; ++e) {
                 idx_t corner[8];
                 for (int d = 0; d < n_corners; ++d) {
                     corner[d] = corner_ss[soa[d][e]];
                 }
-                const idx_t cell = type == HEX8 ? cell_ss[cell_inc_to_uniq[icell++]] : 0;
-                emit_tet4_split(type, split[e], corner, cell, e, o);
+                const idx_t cell = centre ? cell_ss[cell_inc_to_uniq[icell++]] : 0;
+                emit_tet4_split(type, centre, split[e], corner, cell, e, o);
             }
         }
         auto new_block = std::make_shared<Mesh::Block>();

@@ -479,33 +479,6 @@ static HexDomFaceKey hexdom_face_key(const idx_t *const SMESH_RESTRICT *const SM
     return key;
 }
 
-template <typename idx_t>
-int ssmixed_hex_dominant_cut_quads(
-        const ptrdiff_t                                                               n_blocks,
-        const enum ElemType *const                                                    block_types,
-        const ptrdiff_t *const                                                        n_elements,
-        const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT *const SMESH_RESTRICT m_elements,
-        const element_idx_t *const *const                                             hft,
-        CutQuads                                                                     &cut) {
-    using Keys = std::vector<TriangleKey<idx_t>>;
-    return find_cut_quads<idx_t>(
-            n_blocks,
-            block_types,
-            n_elements,
-            n_elements,
-            m_elements,
-            hft,
-            [](const idx_t node) { return node; },
-            [](Keys &triangles, const Keys &queries, std::vector<char> &found) {
-                std::sort(triangles.begin(), triangles.end());
-                for (size_t i = 0; i < queries.size(); ++i) {
-                    found[i] = std::binary_search(triangles.begin(), triangles.end(), queries[i]);
-                }
-                return SMESH_SUCCESS;
-            },
-            cut);
-}
-
 template <typename idx_t, typename geom_t>
 void ssmixed_hex_dominant_cut_points(
         const int                                                                     L,
