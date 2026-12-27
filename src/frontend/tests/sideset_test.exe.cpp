@@ -1030,6 +1030,11 @@ int test_hex27_element_contract() {
   SMESH_TEST_EQ(side_type(EDGE3), NODE1);
   SMESH_TEST_EQ(elem_num_sides(EDGE3), 2);
   SMESH_TEST_EQ(elem_manifold_dim(EDGE3), 1);
+  for (const enum ElemType type : {NODE1, EDGE2, EDGE3, EDGESHELL2, EDGESHELL3, BEAM2, TRI3, TRI6, TRI10, TRISHELL3, TRISHELL6,
+                                   TRISHELL10, QUAD4, QUAD9, QUADSHELL4, QUADSHELL9, TET4, TET10, TET15, TET20, HEX8, HEX27,
+                                   PYRAMID5, WEDGE6, MACRO_TRI3, MACRO_TRISHELL3, MACRO_TET4}) {
+    SMESH_TEST_EQ(type_from_string(type_to_string(type)), type);
+  }
   SMESH_TEST_EQ(type_from_string("EDGESHELL2"), EDGESHELL2);
   SMESH_TEST_EQ(type_from_string("EDGESHELL3"), EDGESHELL3);
   SMESH_TEST_ASSERT(std::strcmp(type_to_string(EDGESHELL3), "EDGESHELL3") == 0);

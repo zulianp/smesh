@@ -5,6 +5,7 @@
 #include "smesh_alloc.hpp"
 #include "smesh_adjacency.hpp"
 #include "smesh_elem_type.hpp"
+#include "smesh_neighbor_buffers.hpp"
 #include "smesh_sort.hpp"
 #include "smesh_types.hpp"
 #include "smesh_tracer.hpp"
@@ -41,13 +42,14 @@ void create_element_adj_table_from_dual_graph(
   }
 
   const int ns = elem_num_sides(element_type_for_algo);
+  const NeighborBuffers<int> buffers(n_elements, adj_ptr, 1);
 
 #pragma omp parallel
 {
 
   idx_t *nodes1 = (idx_t *) SMESH_ALLOC(LocalSideTable::MAX_NUM_NODES_PER_SIDE * sizeof(idx_t));
   idx_t *nodes2 = (idx_t *) SMESH_ALLOC(LocalSideTable::MAX_NUM_NODES_PER_SIDE * sizeof(idx_t));
-  int *assigned = (int *) SMESH_ALLOC(LocalSideTable::MAX_NUM_SIDES * sizeof(int));
+  int *assigned = buffers.local();
 
   #pragma omp for
   for (ptrdiff_t e = 0; e < n_elements; e++) {
@@ -103,7 +105,6 @@ void create_element_adj_table_from_dual_graph(
 
   SMESH_FREE(nodes1);
   SMESH_FREE(nodes2);
-  SMESH_FREE(assigned);
 
 }
 }
@@ -129,9 +130,10 @@ void create_element_adj_table_from_dual_graph_soa(
                 type_to_string(element_type_for_algo));
   }
 
+  const NeighborBuffers<int> buffers(n_elements, adj_ptr, 1);
   idx_t * nodes1 =(idx_t *) SMESH_ALLOC(LocalSideTable::MAX_NUM_NODES_PER_SIDE * sizeof(idx_t));
   idx_t * nodes2 =(idx_t *) SMESH_ALLOC(LocalSideTable::MAX_NUM_NODES_PER_SIDE * sizeof(idx_t));
-  int * assigned =(int *) SMESH_ALLOC(LocalSideTable::MAX_NUM_SIDES * sizeof(int));
+  int * assigned = buffers.local();
 
   const int ns = elem_num_sides(element_type_for_algo);
 
@@ -186,7 +188,6 @@ void create_element_adj_table_from_dual_graph_soa(
 
   SMESH_FREE(nodes1);
   SMESH_FREE(nodes2);
-  SMESH_FREE(assigned);
 }
 
 template <typename idx_t, typename count_t, typename element_idx_t>

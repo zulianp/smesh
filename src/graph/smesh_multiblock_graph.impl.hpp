@@ -538,14 +538,15 @@ int create_multiblock_half_face_table_for_block(
     ns_blocks[b] = elem_num_sides(et);
   }
 
+  const NeighborBuffers<int> buffers(n_block_elements, global_dual_ptr + block_base[target_block], 1);
+
 #pragma omp parallel
   {
     idx_t *nodes1 = (idx_t *)SMESH_ALLOC(
         LocalSideTable::MAX_NUM_NODES_PER_SIDE * sizeof(idx_t));
     idx_t *nodes2 = (idx_t *)SMESH_ALLOC(
         LocalSideTable::MAX_NUM_NODES_PER_SIDE * sizeof(idx_t));
-    int *assigned =
-        (int *)SMESH_ALLOC(LocalSideTable::MAX_NUM_SIDES * sizeof(int));
+    int *assigned = buffers.local();
 
 #pragma omp for
     for (ptrdiff_t e = 0; e < n_block_elements; ++e) {
@@ -610,7 +611,6 @@ int create_multiblock_half_face_table_for_block(
 
     SMESH_FREE(nodes1);
     SMESH_FREE(nodes2);
-    SMESH_FREE(assigned);
   }
 
   *out_table = table;

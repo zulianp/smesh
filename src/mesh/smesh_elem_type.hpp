@@ -114,7 +114,10 @@ namespace smesh {
         if (!strcmp(str, "TRI3")) return TRI3;
         if (!strcmp(str, "TRI6")) return TRI6;
         if (!strcmp(str, "TRI10")) return TRI10;
+        if (!strcmp(str, "BEAM2")) return BEAM2;
         if (!strcmp(str, "TRISHELL3")) return TRISHELL3;
+        if (!strcmp(str, "TRISHELL6")) return TRISHELL6;
+        if (!strcmp(str, "TRISHELL10")) return TRISHELL10;
         if (!strcmp(str, "PYRAMID5")) return PYRAMID5;
         if (!strcmp(str, "WEDGE6")) return WEDGE6;
         if (!strcmp(str, "QUAD4")) return QUAD4;
@@ -126,6 +129,7 @@ namespace smesh {
         if (!strcmp(str, "TET10")) return TET10;
         if (!strcmp(str, "TET20")) return TET20;
         if (!strcmp(str, "MACRO_TRI3")) return MACRO_TRI3;
+        if (!strcmp(str, "MACRO_TRISHELL3")) return MACRO_TRISHELL3;
         if (!strcmp(str, "MACRO_TET4")) return MACRO_TET4;
         if (!strcmp(str, "HEX8")) return HEX8;
         if (!strcmp(str, "HEX27")) return HEX27;
@@ -223,6 +227,8 @@ namespace smesh {
                 return "TRI6";
             case TRISHELL6:
                 return "TRISHELL6";
+            case TRISHELL10:
+                return "TRISHELL10";
             case TRI10:
                 return "TRI10";
             case MACRO_TRI3:
