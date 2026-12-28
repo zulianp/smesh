@@ -2,7 +2,7 @@
 #define SMESH_MULTIBLOCK_GRAPH_IMPL_HPP
 
 #include "smesh_multiblock_graph.hpp"
-#include "smesh_neighbor_buffers.hpp"
+#include "smesh_node_graph.hpp"
 #include "smesh_alloc.hpp"
 #include "smesh_adjacency.hpp"
 #include "smesh_graph.hpp"
@@ -22,73 +22,20 @@ int create_multiblock_n2e(const block_idx_t n_blocks,
                          const ptrdiff_t n_nodes,
                          block_idx_t **out_block_number, count_t **out_n2eptr,
                          element_idx_t **out_elindex) {
-  count_t *n2eptr = (count_t *)SMESH_ALLOC((n_nodes + 1) * sizeof(count_t));
-  std::memset(n2eptr, 0, (n_nodes + 1) * sizeof(count_t));
-
-  int *book_keeping = (int *)SMESH_ALLOC((n_nodes) * sizeof(int));
-  std::memset(book_keeping, 0, (n_nodes) * sizeof(int));
-
-  const bool write_block_number = (out_block_number != nullptr);
-
-  for (block_idx_t i = 0; i < n_blocks; i++) {
-    enum ElemType element_type = element_types[i];
-    int nnodesxelem = elem_num_nodes(element_type);
-
-    for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-      for (ptrdiff_t j = 0; j < n_elements[i]; ++j) {
-        const ptrdiff_t node = static_cast<ptrdiff_t>(elements[i][edof_i][j]);
-        n2eptr[node + 1]++;
-      }
-    }
-  }
-
-  for (ptrdiff_t i = 0; i < n_nodes; ++i) {
-    n2eptr[i + 1] += n2eptr[i];
-  }
-
-  element_idx_t *elindex =
-      (element_idx_t *)SMESH_ALLOC(n2eptr[n_nodes] * sizeof(element_idx_t));
-  block_idx_t *block_number = nullptr;
-  if (write_block_number) {
-    block_number = (block_idx_t *)SMESH_ALLOC(n2eptr[n_nodes] * sizeof(block_idx_t));
-  }
-
-  element_idx_t global_element_base = 0;
-  for (block_idx_t i = 0; i < n_blocks; i++) {
-    enum ElemType element_type = element_types[i];
-    int nnodesxelem = elem_num_nodes(element_type);
-
-    for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-      for (ptrdiff_t j = 0; j < n_elements[i]; ++j) {
-        const ptrdiff_t node = static_cast<ptrdiff_t>(elements[i][edof_i][j]);
-
-        SMESH_ASSERT(n2eptr[node] + book_keeping[node] < n2eptr[node + 1]);
-
-        const count_t pos =
-            static_cast<count_t>(n2eptr[node] + book_keeping[node]);
-        if (write_block_number) {
-          elindex[pos] = static_cast<element_idx_t>(j);
-          block_number[pos] = i;
-        } else {
-          elindex[pos] = global_element_base + static_cast<element_idx_t>(j);
-        }
-
-        book_keeping[node]++;
-      }
-    }
-
-    global_element_base += static_cast<element_idx_t>(n_elements[i]);
-  }
-
-  SMESH_FREE(book_keeping);
-
-  *out_n2eptr = n2eptr;
-  *out_elindex = elindex;
-  if (write_block_number) {
-    *out_block_number = block_number;
-  }
-
+  create_node_elements<idx_t, count_t, element_idx_t>(
+      n_blocks,
+      [=](const block_idx_t b) { return elem_num_nodes(element_types[b]); },
+      n_elements, elements, n_nodes, out_block_number, out_n2eptr, out_elindex);
   return SMESH_SUCCESS;
+}
+
+inline int max_nodes_per_element(const block_idx_t n_blocks,
+                                 const enum ElemType element_types[]) {
+  int max_nxe = 0;
+  for (block_idx_t b = 0; b < n_blocks; ++b) {
+    max_nxe = std::max(max_nxe, elem_num_nodes(element_types[b]));
+  }
+  return max_nxe;
 }
 
 template <typename idx_t, typename count_t, typename element_idx_t>
@@ -100,96 +47,25 @@ int create_multiblock_crs_graph_from_n2e(
     const element_idx_t *const SMESH_RESTRICT elindex,
     const block_idx_t *const SMESH_RESTRICT block_number, count_t **out_rowptr,
     idx_t **out_colidx) {
-  SMESH_UNUSED(n_blocks);
   SMESH_UNUSED(n_elements);
-  count_t *rowptr = (count_t *)SMESH_ALLOC((n_nodes + 1) * sizeof(count_t));
-  idx_t *colidx = 0;
-
-  {
-    rowptr[0] = 0;
-    int max_nxe = 0;
-    for (block_idx_t b = 0; b < n_blocks; ++b) {
-      max_nxe = std::max(max_nxe, static_cast<int>(elem_num_nodes(element_types[b])));
-    }
-    const NeighborBuffers<idx_t> buffers(n_nodes, n2eptr, max_nxe);
-
-#pragma omp parallel
-    {
-      idx_t *const n2nbuff = buffers.local();
-#pragma omp for
-      for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-        count_t ebegin = n2eptr[node];
-        count_t eend = n2eptr[node + 1];
-
-        count_t nneighs = 0;
-
-        for (count_t e = ebegin; e < eend; ++e) {
-          element_idx_t eidx = elindex[e];
-          block_idx_t b = block_number[e];
-
+  create_node_rows<idx_t, count_t>(
+      n_nodes, n2eptr, max_nodes_per_element(n_blocks, element_types),
+      [=](const ptrdiff_t node, idx_t *const SMESH_RESTRICT out) {
+        ptrdiff_t n = 0;
+        for (count_t e = n2eptr[node]; e < n2eptr[node + 1]; ++e) {
+          const element_idx_t eidx = elindex[e];
+          const block_idx_t b = block_number[e];
           SMESH_ASSERT(b < n_blocks);
           SMESH_ASSERT(eidx < n_elements[b]);
-
-          int nnodesxelem = elem_num_nodes(element_types[b]);
-
+          const int nnodesxelem = elem_num_nodes(element_types[b]);
           for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            idx_t neighnode = elems[b][edof_i][eidx];
-            SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-            n2nbuff[nneighs++] = neighnode;
+            out[n++] = elems[b][edof_i][eidx];
           }
         }
-
-        nneighs = static_cast<count_t>(
-            sort_and_unique(n2nbuff, static_cast<size_t>(nneighs)));
-        rowptr[node + 1] = nneighs;
-      }
-    }
-
-    // Cumulative sum
-    for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-      rowptr[node + 1] += rowptr[node];
-    }
-
-    const ptrdiff_t nnz = rowptr[n_nodes];
-    colidx = (idx_t *)SMESH_ALLOC(nnz * sizeof(idx_t));
-
-#pragma omp parallel
-    {
-      idx_t *const n2nbuff = buffers.local();
-#pragma omp for
-      for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-        count_t ebegin = n2eptr[node];
-        count_t eend = n2eptr[node + 1];
-
-        count_t nneighs = 0;
-
-        for (count_t e = ebegin; e < eend; ++e) {
-          element_idx_t eidx = elindex[e];
-          block_idx_t b = block_number[e];
-          SMESH_ASSERT(eidx < n_elements[b]);
-
-          int nnodesxelem = elem_num_nodes(element_types[b]);
-
-          for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            idx_t neighnode = elems[b][edof_i][eidx];
-            SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-            n2nbuff[nneighs++] = neighnode;
-          }
-        }
-
-        nneighs = static_cast<count_t>(
-            sort_and_unique(n2nbuff, static_cast<size_t>(nneighs)));
-
-        for (count_t i = 0; i < nneighs; ++i) {
-          colidx[rowptr[node] + i] = n2nbuff[i];
-        }
-      }
-    }
-  }
-
-  *out_rowptr = rowptr;
-  *out_colidx = colidx;
-  return 0;
+        return n;
+      },
+      out_rowptr, out_colidx);
+  return SMESH_SUCCESS;
 }
 
 template <typename idx_t, typename count_t, typename element_idx_t>
@@ -225,99 +101,28 @@ int create_multiblock_crs_graph_upper_triangular_from_n2e(
     const element_idx_t *const SMESH_RESTRICT elindex,
     const block_idx_t *const SMESH_RESTRICT block_number, count_t **out_rowptr,
     idx_t **out_colidx) {
-  SMESH_UNUSED(n_blocks);
   SMESH_UNUSED(n_elements);
-
-  count_t *rowptr = (count_t *)SMESH_ALLOC((n_nodes + 1) * sizeof(count_t));
-  idx_t *colidx = 0;
-
-  {
-    rowptr[0] = 0;
-    int max_nxe = 0;
-    for (block_idx_t b = 0; b < n_blocks; ++b) {
-      max_nxe = std::max(max_nxe, static_cast<int>(elem_num_nodes(element_types[b])));
-    }
-    const NeighborBuffers<idx_t> buffers(n_nodes, n2eptr, max_nxe);
-
-    {
-#pragma omp parallel for
-      for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-        idx_t *const n2nbuff = buffers.local();
-
-        count_t ebegin = n2eptr[node];
-        count_t eend = n2eptr[node + 1];
-
-        count_t nneighs = 0;
-
-        for (count_t e = ebegin; e < eend; ++e) {
-          element_idx_t eidx = elindex[e];
-          block_idx_t b = block_number[e];
+  create_node_rows<idx_t, count_t>(
+      n_nodes, n2eptr, max_nodes_per_element(n_blocks, element_types),
+      [=](const ptrdiff_t node, idx_t *const SMESH_RESTRICT out) {
+        ptrdiff_t n = 0;
+        for (count_t e = n2eptr[node]; e < n2eptr[node + 1]; ++e) {
+          const element_idx_t eidx = elindex[e];
+          const block_idx_t b = block_number[e];
           SMESH_ASSERT(b < n_blocks);
           SMESH_ASSERT(eidx < n_elements[b]);
-
-          int nnodesxelem = elem_num_nodes(element_types[b]);
-
+          const int nnodesxelem = elem_num_nodes(element_types[b]);
           for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            idx_t neighnode = elems[b][edof_i][eidx];
+            const idx_t neighnode = elems[b][edof_i][eidx];
             if (neighnode > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = neighnode;
+              out[n++] = neighnode;
             }
           }
         }
-
-        nneighs = static_cast<count_t>(
-            sort_and_unique(n2nbuff, static_cast<size_t>(nneighs)));
-        rowptr[node + 1] = nneighs;
-      }
-
-      // Cumulative sum
-      for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-        rowptr[node + 1] += rowptr[node];
-      }
-
-      const ptrdiff_t nnz = rowptr[n_nodes];
-      colidx = (idx_t *)SMESH_ALLOC(nnz * sizeof(idx_t));
-
-      {
-#pragma omp parallel for
-        for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-          idx_t *const n2nbuff = buffers.local();
-          count_t ebegin = n2eptr[node];
-          count_t eend = n2eptr[node + 1];
-
-          count_t nneighs = 0;
-
-          for (count_t e = ebegin; e < eend; ++e) {
-            element_idx_t eidx = elindex[e];
-            block_idx_t b = block_number[e];
-            SMESH_ASSERT(eidx < n_elements[b]);
-
-            int nnodesxelem = elem_num_nodes(element_types[b]);
-
-            for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-              idx_t neighnode = elems[b][edof_i][eidx];
-              if (neighnode > node) {
-                SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-                n2nbuff[nneighs++] = neighnode;
-              }
-            }
-          }
-
-          nneighs = static_cast<count_t>(
-              sort_and_unique(n2nbuff, static_cast<size_t>(nneighs)));
-
-          for (count_t i = 0; i < nneighs; ++i) {
-            colidx[rowptr[node] + i] = n2nbuff[i];
-          }
-        }
-      }
-    }
-  }
-
-  *out_rowptr = rowptr;
-  *out_colidx = colidx;
-  return 0;
+        return n;
+      },
+      out_rowptr, out_colidx);
+  return SMESH_SUCCESS;
 }
 
 template <typename idx_t, typename count_t, typename element_idx_t>
@@ -629,243 +434,76 @@ int create_multiblock_edge_graph_from_n2e(
     idx_t **out_colidx) {
   SMESH_UNUSED(n_blocks);
   SMESH_UNUSED(n_elements);
-  count_t *rowptr = (count_t *)SMESH_ALLOC((n_nodes + 1) * sizeof(count_t));
-  rowptr[0] = 0;
+  static constexpr int simplex_edges[6][2] = {{0, 1}, {1, 2}, {2, 0},
+                                              {0, 3}, {1, 3}, {2, 3}};
+  static constexpr int quad4_edges[4][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}};
+  static constexpr int hex8_edges[12][2] = {
+      {0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
+      {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+  static constexpr int wedge6_edges[9][2] = {{0, 1}, {1, 2}, {2, 0},
+                                             {3, 4}, {4, 5}, {5, 3},
+                                             {0, 3}, {1, 4}, {2, 5}};
+  static constexpr int pyramid5_edges[8][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0},
+                                               {0, 4}, {1, 4}, {2, 4}, {3, 4}};
   // At most an edge twice, the element's nodes repeated.
-  const NeighborBuffers<idx_t> buffers(n_nodes, n2eptr, 24);
-
-#pragma omp parallel
-  {
-    idx_t *const n2nbuff = buffers.local();
-#pragma omp for
-    for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-      count_t nneighs = 0;
-      const count_t ebegin = n2eptr[node];
-      const count_t eend = n2eptr[node + 1];
-
-      for (count_t ei = ebegin; ei < eend; ++ei) {
-        const block_idx_t b = block_number[ei];
-        const element_idx_t eidx = elindex[ei];
-        const enum ElemType element_type = element_types[b];
-        const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT block_elems =
-            elems[b];
-
-        if (element_type == TET4 || element_type == TRI3 ||
-            element_type == TRISHELL3) {
-          const int nnodesxelem = elem_num_nodes(element_type);
-          int lidx = -1;
-          for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            if (block_elems[edof_i][eidx] == static_cast<idx_t>(node)) {
-              lidx = edof_i;
-              break;
-            }
+  create_node_rows<idx_t, count_t>(
+      n_nodes, n2eptr, 24,
+      [=](const ptrdiff_t node, idx_t *const SMESH_RESTRICT out) {
+        ptrdiff_t n = 0;
+        for (count_t e = n2eptr[node]; e < n2eptr[node + 1]; ++e) {
+          const block_idx_t b = block_number[e];
+          const element_idx_t eidx = elindex[e];
+          const int (*edges)[2] = nullptr;
+          int n_edges = 0;
+          switch (element_types[b]) {
+          case TRI3:
+          case TRISHELL3:
+            edges = simplex_edges;
+            n_edges = 3;
+            break;
+          case TET4:
+            edges = simplex_edges;
+            n_edges = 6;
+            break;
+          case QUAD4:
+          case QUADSHELL4:
+            edges = quad4_edges;
+            n_edges = 4;
+            break;
+          case HEX8:
+            edges = hex8_edges;
+            n_edges = 12;
+            break;
+          case WEDGE6:
+            edges = wedge6_edges;
+            n_edges = 9;
+            break;
+          case PYRAMID5:
+            edges = pyramid5_edges;
+            n_edges = 8;
+            break;
+          default:
+            SMESH_ERROR(
+                "create_multiblock_edge_graph_from_n2e: unsupported element "
+                "type %s\n",
+                type_to_string(element_types[b]));
           }
-          SMESH_ASSERT(lidx != -1);
-          for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            if (edof_i == lidx) {
-              continue;
+          for (int k = 0; k < n_edges; ++k) {
+            const idx_t n0 = elems[b][edges[k][0]][eidx];
+            const idx_t n1 = elems[b][edges[k][1]][eidx];
+            if (n0 == static_cast<idx_t>(node) &&
+                static_cast<ptrdiff_t>(n1) > node) {
+              out[n++] = n1;
             }
-            const idx_t neighnode = block_elems[edof_i][eidx];
-            if (static_cast<ptrdiff_t>(neighnode) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = neighnode;
-            }
-          }
-        } else if (element_type == QUAD4 || element_type == QUADSHELL4) {
-          static const int nnodesxelem = 4;
-          int lidx = -1;
-          for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            if (block_elems[edof_i][eidx] == static_cast<idx_t>(node)) {
-              lidx = edof_i;
-              break;
-            }
-          }
-          SMESH_ASSERT(lidx != -1);
-          for (int d = 1; d < 4; d += 2) {
-            const idx_t neighnode = block_elems[(lidx + d) % 4][eidx];
-            if (static_cast<ptrdiff_t>(neighnode) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = neighnode;
-            }
-          }
-        } else if (element_type == HEX8) {
-          static int hex8_edges[12][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
-                                          {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
-          for (int e = 0; e < 12; ++e) {
-            const idx_t n0 = block_elems[hex8_edges[e][0]][eidx];
-            const idx_t n1 = block_elems[hex8_edges[e][1]][eidx];
-            if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n1;
-            }
-            if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n0;
-            }
-          }
-        } else if (element_type == WEDGE6) {
-          static int wedge6_edges[9][2] = {{0, 1}, {1, 2}, {2, 0}, {3, 4}, {4, 5},
-                                           {5, 3}, {0, 3}, {1, 4}, {2, 5}};
-          for (int e = 0; e < 9; ++e) {
-            const idx_t n0 = block_elems[wedge6_edges[e][0]][eidx];
-            const idx_t n1 = block_elems[wedge6_edges[e][1]][eidx];
-            if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n1;
-            }
-            if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n0;
-            }
-          }
-        } else if (element_type == PYRAMID5) {
-          static int pyramid5_edges[8][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0},
-                                             {0, 4}, {1, 4}, {2, 4}, {3, 4}};
-          for (int e = 0; e < 8; ++e) {
-            const idx_t n0 = block_elems[pyramid5_edges[e][0]][eidx];
-            const idx_t n1 = block_elems[pyramid5_edges[e][1]][eidx];
-            if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n1;
-            }
-            if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n0;
-            }
-          }
-        } else {
-          SMESH_ERROR(
-              "create_multiblock_edge_graph_from_n2e: unsupported element "
-              "type %s\n",
-              type_to_string(element_type));
-        }
-      }
-
-      nneighs = static_cast<count_t>(
-          sort_and_unique(n2nbuff, static_cast<size_t>(nneighs)));
-      rowptr[node + 1] = nneighs;
-    }
-  }
-
-  for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-    rowptr[node + 1] += rowptr[node];
-  }
-
-  const ptrdiff_t nnz = rowptr[n_nodes];
-  idx_t *colidx = (idx_t *)SMESH_ALLOC(static_cast<size_t>(nnz) * sizeof(idx_t));
-
-#pragma omp parallel
-  {
-    idx_t *const n2nbuff = buffers.local();
-#pragma omp for
-    for (ptrdiff_t node = 0; node < n_nodes; ++node) {
-      count_t nneighs = 0;
-      const count_t ebegin = n2eptr[node];
-      const count_t eend = n2eptr[node + 1];
-
-      for (count_t ei = ebegin; ei < eend; ++ei) {
-        const block_idx_t b = block_number[ei];
-        const element_idx_t eidx = elindex[ei];
-        const enum ElemType element_type = element_types[b];
-        const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT block_elems =
-            elems[b];
-
-        if (element_type == TET4 || element_type == TRI3 ||
-            element_type == TRISHELL3) {
-          const int nnodesxelem = elem_num_nodes(element_type);
-          int lidx = -1;
-          for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            if (block_elems[edof_i][eidx] == static_cast<idx_t>(node)) {
-              lidx = edof_i;
-              break;
-            }
-          }
-          SMESH_ASSERT(lidx != -1);
-          for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            if (edof_i == lidx) {
-              continue;
-            }
-            const idx_t neighnode = block_elems[edof_i][eidx];
-            if (static_cast<ptrdiff_t>(neighnode) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = neighnode;
-            }
-          }
-        } else if (element_type == QUAD4 || element_type == QUADSHELL4) {
-          static const int nnodesxelem = 4;
-          int lidx = -1;
-          for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            if (block_elems[edof_i][eidx] == static_cast<idx_t>(node)) {
-              lidx = edof_i;
-              break;
-            }
-          }
-          SMESH_ASSERT(lidx != -1);
-          for (int d = 1; d < 4; d += 2) {
-            const idx_t neighnode = block_elems[(lidx + d) % 4][eidx];
-            if (static_cast<ptrdiff_t>(neighnode) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = neighnode;
-            }
-          }
-        } else if (element_type == HEX8) {
-          static int hex8_edges[12][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
-                                          {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
-          for (int e = 0; e < 12; ++e) {
-            const idx_t n0 = block_elems[hex8_edges[e][0]][eidx];
-            const idx_t n1 = block_elems[hex8_edges[e][1]][eidx];
-            if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n1;
-            }
-            if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n0;
-            }
-          }
-        } else if (element_type == WEDGE6) {
-          static int wedge6_edges[9][2] = {{0, 1}, {1, 2}, {2, 0}, {3, 4}, {4, 5},
-                                           {5, 3}, {0, 3}, {1, 4}, {2, 5}};
-          for (int e = 0; e < 9; ++e) {
-            const idx_t n0 = block_elems[wedge6_edges[e][0]][eidx];
-            const idx_t n1 = block_elems[wedge6_edges[e][1]][eidx];
-            if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n1;
-            }
-            if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n0;
-            }
-          }
-        } else if (element_type == PYRAMID5) {
-          static int pyramid5_edges[8][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0},
-                                             {0, 4}, {1, 4}, {2, 4}, {3, 4}};
-          for (int e = 0; e < 8; ++e) {
-            const idx_t n0 = block_elems[pyramid5_edges[e][0]][eidx];
-            const idx_t n1 = block_elems[pyramid5_edges[e][1]][eidx];
-            if (n0 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n1) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n1;
-            }
-            if (n1 == static_cast<idx_t>(node) && static_cast<ptrdiff_t>(n0) > node) {
-              SMESH_ASSERT(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = n0;
+            if (n1 == static_cast<idx_t>(node) &&
+                static_cast<ptrdiff_t>(n0) > node) {
+              out[n++] = n0;
             }
           }
         }
-      }
-
-      nneighs = static_cast<count_t>(
-          sort_and_unique(n2nbuff, static_cast<size_t>(nneighs)));
-      for (count_t i = 0; i < nneighs; ++i) {
-        colidx[rowptr[node] + i] = n2nbuff[i];
-      }
-    }
-  }
-
-  *out_rowptr = rowptr;
-  *out_colidx = colidx;
+        return n;
+      },
+      out_rowptr, out_colidx);
   return SMESH_SUCCESS;
 }
 

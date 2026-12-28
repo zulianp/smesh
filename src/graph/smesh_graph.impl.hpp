@@ -2,7 +2,7 @@
 #define SMESH_GRAPH_IMPL_HPP
 
 #include "smesh_alloc.hpp"
-#include "smesh_neighbor_buffers.hpp"
+#include "smesh_node_graph.hpp"
 #include "smesh_graph.hpp"
 #include "smesh_tracer.hpp"
 
@@ -52,53 +52,9 @@ int create_n2e(const ptrdiff_t nelements, const ptrdiff_t nnodes,
                count_t **out_n2eptr, element_idx_t **out_elindex) {
   SMESH_TRACE_SCOPE("create_n2e");
 
-#ifdef SMESH_ENABLE_MEM_DIAGNOSTICS
-  printf("build_n2e: allocating %g GB\n",
-         (nnodes + 1) * sizeof(count_t) * 1e-9);
-#endif
-
-  count_t *n2eptr = (count_t *)SMESH_ALLOC((nnodes + 1) * sizeof(count_t));
-  memset(n2eptr, 0, (nnodes + 1) * sizeof(count_t));
-
-  int *book_keeping = (int *)SMESH_ALLOC((nnodes) * sizeof(int));
-  memset(book_keeping, 0, (nnodes) * sizeof(int));
-
-  for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-    for (ptrdiff_t i = 0; i < nelements; ++i) {
-      assert(elems[edof_i][i] < nnodes);
-      assert(elems[edof_i][i] >= 0);
-
-      ++n2eptr[elems[edof_i][i] + 1];
-    }
-  }
-
-  for (ptrdiff_t i = 0; i < nnodes; ++i) {
-    n2eptr[i + 1] += n2eptr[i];
-  }
-
-#ifdef SMESH_ENABLE_MEM_DIAGNOSTICS
-  printf("build_n2e: allocating %g GB\n",
-         n2eptr[nnodes] * sizeof(element_idx_t) * 1e-9);
-#endif
-  element_idx_t *elindex = (element_idx_t *)SMESH_ALLOC(
-      static_cast<size_t>(n2eptr[nnodes]) * sizeof(element_idx_t));
-
-  for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-    for (ptrdiff_t i = 0; i < nelements; ++i) {
-      const idx_t node = elems[edof_i][i];
-
-      assert(n2eptr[node] + book_keeping[node] < n2eptr[node + 1]);
-
-      elindex[n2eptr[node] + book_keeping[node]++] =
-          static_cast<element_idx_t>(i);
-    }
-  }
-
-  SMESH_FREE(book_keeping);
-
-  *out_n2eptr = n2eptr;
-  *out_elindex = elindex;
-
+  create_node_elements<idx_t, count_t, element_idx_t>(
+      1, [=](const block_idx_t) { return nnodesxelem; }, &nelements, &elems,
+      nnodes, nullptr, out_n2eptr, out_elindex);
   return SMESH_SUCCESS;
 }
 
@@ -197,100 +153,20 @@ int create_n2n_from_n2e(
     const element_idx_t *const SMESH_RESTRICT elindex, count_t **out_rowptr,
     idx_t **out_colidx) {
   SMESH_UNUSED(nelements);
-  count_t *rowptr = (count_t *)SMESH_ALLOC((nnodes + 1) * sizeof(count_t));
-  idx_t *colidx = 0;
-
-  // Each node gathers nnodesxelem entries per incident element before sort and unique: a fixed stack buffer
-  // overflows (silently, the assert is compiled out with NDEBUG) for nodes in many elements, e.g. the nodes of
-  // many contact pairs. Size it by the largest node degree; the stack buffer serves the common case.
-  enum { n2n_stack_size = 4096 };
-  ptrdiff_t maxdeg = 0;
-#pragma omp parallel for reduction(max : maxdeg)
-  for (ptrdiff_t node = 0; node < nnodes; ++node) {
-    const ptrdiff_t deg = n2eptr[node + 1] - n2eptr[node];
-    maxdeg = deg > maxdeg ? deg : maxdeg;
-  }
-  const ptrdiff_t buffsize = maxdeg * nnodesxelem;
-
-  {
-    rowptr[0] = 0;
-
-#pragma omp parallel
-    {
-      idx_t stackbuff[n2n_stack_size];
-      idx_t *const n2nbuff = buffsize > n2n_stack_size
-                                 ? (idx_t *)SMESH_ALLOC(buffsize * sizeof(idx_t))
-                                 : stackbuff;
-#pragma omp for
-      for (ptrdiff_t node = 0; node < nnodes; ++node) {
-        count_t ebegin = n2eptr[node];
-        count_t eend = n2eptr[node + 1];
-
-        idx_t nneighs = 0;
-
-        for (count_t e = ebegin; e < eend; ++e) {
-          element_idx_t eidx = elindex[e];
+  create_node_rows<idx_t, count_t>(
+      nnodes, n2eptr, nnodesxelem,
+      [=](const ptrdiff_t node, idx_t *const SMESH_RESTRICT out) {
+        ptrdiff_t n = 0;
+        for (count_t e = n2eptr[node]; e < n2eptr[node + 1]; ++e) {
+          const element_idx_t eidx = elindex[e];
           assert(eidx < nelements);
-
           for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            idx_t neighnode = elems[edof_i][eidx];
-            assert(nneighs < buffsize);
-            n2nbuff[nneighs++] = neighnode;
+            out[n++] = elems[edof_i][eidx];
           }
         }
-
-        nneighs = sort_and_unique(n2nbuff, nneighs);
-        rowptr[node + 1] = nneighs;
-      }
-
-      if (n2nbuff != stackbuff) SMESH_FREE(n2nbuff);
-    }
-
-    // Cumulative sum
-    for (ptrdiff_t node = 0; node < nnodes; ++node) {
-      rowptr[node + 1] += rowptr[node];
-    }
-
-    const ptrdiff_t nnz = rowptr[nnodes];
-    colidx = (idx_t *)SMESH_ALLOC(nnz * sizeof(idx_t));
-
-#pragma omp parallel
-    {
-      idx_t stackbuff[n2n_stack_size];
-      idx_t *const n2nbuff = buffsize > n2n_stack_size
-                                 ? (idx_t *)SMESH_ALLOC(buffsize * sizeof(idx_t))
-                                 : stackbuff;
-#pragma omp for
-      for (ptrdiff_t node = 0; node < nnodes; ++node) {
-        count_t ebegin = n2eptr[node];
-        count_t eend = n2eptr[node + 1];
-
-        idx_t nneighs = 0;
-
-        for (count_t e = ebegin; e < eend; ++e) {
-          element_idx_t eidx = elindex[e];
-          assert(eidx < nelements);
-
-          for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-            idx_t neighnode = elems[edof_i][eidx];
-            assert(nneighs < buffsize);
-            n2nbuff[nneighs++] = neighnode;
-          }
-        }
-
-        nneighs = sort_and_unique(n2nbuff, nneighs);
-
-        for (idx_t i = 0; i < nneighs; ++i) {
-          colidx[rowptr[node] + i] = n2nbuff[i];
-        }
-      }
-
-      if (n2nbuff != stackbuff) SMESH_FREE(n2nbuff);
-    }
-  }
-
-  *out_rowptr = rowptr;
-  *out_colidx = colidx;
+        return n;
+      },
+      out_rowptr, out_colidx);
   return SMESH_SUCCESS;
 }
 
@@ -318,91 +194,11 @@ static int create_crs_graph_mem_conservative(
 }
 
 template <typename idx_t, typename count_t>
-static int create_crs_graph_faster(
-    const ptrdiff_t nelements, const ptrdiff_t nnodes, const int nnodesxelem,
-    const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT elems,
-    count_t **out_rowptr, idx_t **out_colidx) {
-  SMESH_TRACE_SCOPE("create_crs_graph_faster");
-  using element_idx_t_local = ptrdiff_t;
-
-  ptrdiff_t nnz = 0;
-  count_t *rowptr = (count_t *)SMESH_ALLOC((nnodes + 1) * sizeof(count_t));
-  idx_t *colidx = 0;
-
-  {
-    count_t *n2eptr;
-    element_idx_t_local *elindex;
-    create_n2e<idx_t, count_t, element_idx_t_local>(
-        nelements, nnodes, nnodesxelem, elems, &n2eptr, &elindex);
-
-    rowptr[0] = 0;
-    const NeighborBuffers<idx_t> buffers(nnodes, n2eptr, nnodesxelem);
-
-    ptrdiff_t overestimated_nnz = 0;
-#pragma omp parallel for reduction(+ : overestimated_nnz)
-    for (ptrdiff_t node = 0; node < nnodes; ++node) {
-      const count_t ebegin = n2eptr[node];
-      const count_t eend = n2eptr[node + 1];
-      idx_t nneighs = (eend - ebegin) * nnodesxelem;
-      overestimated_nnz += nneighs;
-    }
-
-    colidx = (idx_t *)SMESH_ALLOC(overestimated_nnz * sizeof(idx_t));
-
-    ptrdiff_t coloffset = 0;
-    idx_t *const n2nbuff = buffers.local();
-    for (ptrdiff_t node = 0; node < nnodes; ++node) {
-      const count_t ebegin = n2eptr[node];
-      const count_t eend = n2eptr[node + 1];
-
-      idx_t nneighs = 0;
-      for (count_t e = ebegin; e < eend; ++e) {
-        const element_idx_t_local eidx = elindex[e];
-        assert(eidx < nelements);
-
-        for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-          const idx_t neighnode = elems[edof_i][eidx];
-          assert(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-          n2nbuff[nneighs++] = neighnode;
-        }
-      }
-
-      nneighs = sort_and_unique(n2nbuff, nneighs);
-
-      nnz += nneighs;
-      rowptr[node + 1] = nnz;
-
-      for (idx_t i = 0; i < nneighs; ++i) {
-        colidx[coloffset + i] = n2nbuff[i];
-      }
-
-      coloffset += nneighs;
-    }
-
-    SMESH_FREE(n2eptr);
-    SMESH_FREE(elindex);
-  }
-
-  *out_rowptr = rowptr;
-  *out_colidx = colidx;
-  return SMESH_SUCCESS;
-}
-
-template <typename idx_t, typename count_t>
 int create_crs_graph_for_elem_type(
     const enum ElemType element_type, const ptrdiff_t nelements,
     const ptrdiff_t nnodes,
     const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT elems,
     count_t **out_rowptr, idx_t **out_colidx) {
-  int SMESH_CRS_FAST_SERIAL = 0;
-  SMESH_READ_ENV(SMESH_CRS_FAST_SERIAL, atoi);
-
-  if (SMESH_CRS_FAST_SERIAL) {
-    return create_crs_graph_faster<idx_t, count_t>(
-        nelements, nnodes, elem_num_nodes(element_type), elems, out_rowptr,
-        out_colidx);
-  }
-
   return create_crs_graph_mem_conservative<idx_t, count_t>(
       nelements, nnodes, elem_num_nodes(element_type), elems, out_rowptr,
       out_colidx);
@@ -413,14 +209,6 @@ int create_crs_graph_from_element(
     const ptrdiff_t nelements, const ptrdiff_t nnodes, int nxe,
     const idx_t *const SMESH_RESTRICT *const SMESH_RESTRICT elems,
     count_t **out_rowptr, idx_t **out_colidx) {
-  int SMESH_CRS_FAST_SERIAL = 0;
-  SMESH_READ_ENV(SMESH_CRS_FAST_SERIAL, atoi);
-
-  if (SMESH_CRS_FAST_SERIAL) {
-    return create_crs_graph_faster<idx_t, count_t>(
-        nelements, nnodes, nxe, elems, out_rowptr, out_colidx);
-  }
-
   return create_crs_graph_mem_conservative<idx_t, count_t>(
       nelements, nnodes, nxe, elems, out_rowptr, out_colidx);
 }
@@ -675,82 +463,23 @@ static int create_crs_graph_upper_triangular_from_n2e(
     const element_idx_t *const SMESH_RESTRICT elindex, count_t **out_rowptr,
     idx_t **out_colidx) {
   SMESH_UNUSED(nelements);
-  count_t *rowptr = (count_t *)SMESH_ALLOC((nnodes + 1) * sizeof(count_t));
-  idx_t *colidx = 0;
-
-  {
-    rowptr[0] = 0;
-    const NeighborBuffers<idx_t> buffers(nnodes, n2eptr, nnodesxelem);
-
-    {
-#pragma omp parallel for
-      for (ptrdiff_t node = 0; node < nnodes; ++node) {
-        idx_t *const n2nbuff = buffers.local();
-
-        const count_t ebegin = n2eptr[node];
-        const count_t eend = n2eptr[node + 1];
-
-        idx_t nneighs = 0;
-
-        for (count_t e = ebegin; e < eend; ++e) {
+  create_node_rows<idx_t, count_t>(
+      nnodes, n2eptr, nnodesxelem,
+      [=](const ptrdiff_t node, idx_t *const SMESH_RESTRICT out) {
+        ptrdiff_t n = 0;
+        for (count_t e = n2eptr[node]; e < n2eptr[node + 1]; ++e) {
           const element_idx_t eidx = elindex[e];
           assert(eidx < nelements);
-
           for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
             const idx_t neighnode = elems[edof_i][eidx];
             if (neighnode > node) {
-              assert(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-              n2nbuff[nneighs++] = neighnode;
+              out[n++] = neighnode;
             }
           }
         }
-
-        nneighs = sort_and_unique(n2nbuff, nneighs);
-        rowptr[node + 1] = nneighs;
-      }
-
-      // Cumulative sum
-      for (ptrdiff_t node = 0; node < nnodes; ++node) {
-        rowptr[node + 1] += rowptr[node];
-      }
-
-      const ptrdiff_t nnz = rowptr[nnodes];
-      colidx = (idx_t *)SMESH_ALLOC(nnz * sizeof(idx_t));
-
-      {
-#pragma omp parallel for
-        for (ptrdiff_t node = 0; node < nnodes; ++node) {
-          idx_t *const n2nbuff = buffers.local();
-          const count_t ebegin = n2eptr[node];
-          const count_t eend = n2eptr[node + 1];
-
-          idx_t nneighs = 0;
-
-          for (count_t e = ebegin; e < eend; ++e) {
-            const element_idx_t eidx = elindex[e];
-            assert(eidx < nelements);
-
-            for (int edof_i = 0; edof_i < nnodesxelem; ++edof_i) {
-              const idx_t neighnode = elems[edof_i][eidx];
-              if (neighnode > node) {
-                assert(static_cast<ptrdiff_t>(nneighs) < buffers.size());
-                n2nbuff[nneighs++] = neighnode;
-              }
-            }
-          }
-
-          nneighs = sort_and_unique(n2nbuff, nneighs);
-
-          for (idx_t i = 0; i < nneighs; ++i) {
-            colidx[rowptr[node] + i] = n2nbuff[i];
-          }
-        }
-      }
-    }
-  }
-
-  *out_rowptr = rowptr;
-  *out_colidx = colidx;
+        return n;
+      },
+      out_rowptr, out_colidx);
   return SMESH_SUCCESS;
 }
 
