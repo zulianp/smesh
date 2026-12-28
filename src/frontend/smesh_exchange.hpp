@@ -30,13 +30,19 @@ public:
                const ExecutionSpace execution_space = EXECUTION_SPACE_HOST);
 
 #if defined(SMESH_ENABLE_MPI)
+  /// The exchange of any numbering in which the ghosts follow the owned entries, the ghosts by their
+  /// global numbers; `execution_space` as in create_nodal.
   static std::shared_ptr<Exchange>
   create(const std::shared_ptr<Communicator> &comm,
          const ExchangeScope exchange_scope,
          const ptrdiff_t n_local_nodes, const ptrdiff_t n_owned_nodes,
          const int *const node_owner,
-         const ptrdiff_t *const node_offsets, const idx_t *const ghosts);
+         const ptrdiff_t *const node_offsets, const idx_t *const ghosts,
+         const ExecutionSpace execution_space = EXECUTION_SPACE_HOST);
 #endif
+  /// Whether this MPI sends and receives device memory, at run time.
+  static bool mpi_takes_device_memory();
+
   Exchange(const std::shared_ptr<Communicator> &comm);
   ~Exchange();
 
@@ -65,6 +71,9 @@ public:
   class Impl;
 
 private:
+  // Its gathers take device buffers from now on.
+  void move_to_device();
+
   std::unique_ptr<Impl> impl_;
 };
 

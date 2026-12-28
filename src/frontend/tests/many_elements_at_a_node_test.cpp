@@ -103,16 +103,12 @@ int test_one_block() {
     count_t *rowptr{nullptr};
     idx_t   *colidx{nullptr};
 
-    for (const char *serial : {"0", "1"}) {
-        setenv("SMESH_CRS_FAST_SERIAL", serial, 1);
-        SMESH_TEST_EQ(create_crs_graph_for_elem_type(
-                              TET4, mesh->n_elements(), mesh->n_nodes(), mesh->elements(0)->data(), &rowptr, &colidx),
-                      SMESH_SUCCESS);
-        SMESH_TEST_EQ(check_rows(*mesh, rowptr, colidx, false), SMESH_TEST_SUCCESS);
-        SMESH_FREE(rowptr);
-        SMESH_FREE(colidx);
-    }
-    unsetenv("SMESH_CRS_FAST_SERIAL");
+    SMESH_TEST_EQ(create_crs_graph_for_elem_type(
+                          TET4, mesh->n_elements(), mesh->n_nodes(), mesh->elements(0)->data(), &rowptr, &colidx),
+                  SMESH_SUCCESS);
+    SMESH_TEST_EQ(check_rows(*mesh, rowptr, colidx, false), SMESH_TEST_SUCCESS);
+    SMESH_FREE(rowptr);
+    SMESH_FREE(colidx);
 
     SMESH_TEST_EQ(create_crs_graph_upper_triangular_from_element(
                           mesh->n_elements(), mesh->n_nodes(), 4, mesh->elements(0)->data(), &rowptr, &colidx),

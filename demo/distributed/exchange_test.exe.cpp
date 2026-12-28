@@ -258,6 +258,7 @@ int main(int argc, char **argv) {
       return SMESH_FAILURE;
     }
 
+    // Multiples that are exact: the compiler may round a sum differently where it is formed twice.
     constexpr ptrdiff_t wide_block_size = 5;
     auto nodal_wide = create_host_buffer<geom_t>(n_nodes_local * wide_block_size);
     auto b_nodal_wide = nodal_wide->data();
@@ -265,7 +266,7 @@ int main(int argc, char **argv) {
     for (ptrdiff_t i = 0; i < n_nodes_owned; ++i) {
       for (ptrdiff_t c = 0; c < wide_block_size; ++c) {
         b_nodal_wide[i * wide_block_size + c] =
-            (geom_t)(10 * b_points[0][i] + (geom_t)(c + 1));
+            (geom_t)(1 << c) * b_points[0][i];
       }
     }
     for (ptrdiff_t i = n_nodes_owned; i < n_nodes_local; ++i) {
@@ -279,7 +280,7 @@ int main(int argc, char **argv) {
     for (ptrdiff_t i = 0; i < n_nodes_local; ++i) {
       for (ptrdiff_t c = 0; c < wide_block_size; ++c) {
         const geom_t expected =
-            (geom_t)(10 * b_points[0][i] + (geom_t)(c + 1));
+            (geom_t)(1 << c) * b_points[0][i];
         const geom_t actual = b_nodal_wide[i * wide_block_size + c];
         if (actual != expected) {
           SMESH_ERROR(
