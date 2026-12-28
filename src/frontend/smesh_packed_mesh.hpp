@@ -17,6 +17,8 @@ namespace smesh {
 
         std::shared_ptr<Mesh> mesh() const;
         SharedBuffer<idx_t>   node_map() const;
+        /// `pack_size`: elements per pack at most, SMESH_ELEMENTS_PER_PACK before it; 0: a number of packs that
+        /// threads share evenly.
         static std::shared_ptr<PackedMesh> create(const std::shared_ptr<Mesh>    &mesh,
                                               const std::vector<std::string> &block_names = {},
                                               const bool                      modify_mesh = false,
