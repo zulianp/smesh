@@ -349,36 +349,7 @@ Exchange::create_nodal(const std::shared_ptr<Mesh> &mesh,
     }
   }
 
-  if (ret && execution_space == EXECUTION_SPACE_DEVICE) {
-#if defined(SMESH_ENABLE_CUDA)
-    // Where the run enabled it, peers on this node through NCCL and the others through
-    // GPU-aware MPI: NCCL is the faster within a node and not to be trusted between nodes
-    // (smesh_device_communicator.hpp). A rank with no peer to reach through MPI (one rank, or
-    // only NCCL's peers) hands MPI no device memory and needs no GPU-aware MPI.
-    auto &impl = *ret->impl_;
-    impl.device_comm = mesh->comm()->device();
-    impl.any_remote = false;
-    for (auto *peers : {&impl.gather_sends, &impl.gather_recvs}) {
-      for (auto &peer : *peers) {
-        peer.on_node = impl.device_comm && impl.device_comm->node_rank(peer.rank) >= 0;
-        impl.any_remote = impl.any_remote || !peer.on_node;
-      }
-    }
-    if (impl.any_remote && !mpi_takes_device_memory()) {
-      SMESH_ERROR("Exchange::create_nodal: a device exchange with ranks on other nodes needs "
-                  "GPU-aware MPI, which this MPI does not provide (with Cray MPICH: "
-                  "MPICH_GPU_SUPPORT_ENABLED=1; with chipStar: CHIP_BE=level0 and MPICH's Level "
-                  "Zero support, or SMESH_MPI_GPU_SUPPORT=1)\n");
-    }
-    ret->impl_->execution_space = EXECUTION_SPACE_DEVICE;
-    ret->impl_->device_sparse_idx = to_device(ret->impl_->sparse_idx);
-    if (ret->impl_->import_idx) {
-      ret->impl_->device_import_idx = to_device(ret->impl_->import_idx);
-    }
-#else
-    SMESH_ERROR("Exchange::create_nodal: a device exchange in a build without CUDA\n");
-#endif
-  }
+  if (ret && execution_space == EXECUTION_SPACE_DEVICE) ret->move_to_device();
   return ret;
 
 #else
@@ -389,11 +360,41 @@ Exchange::create_nodal(const std::shared_ptr<Mesh> &mesh,
 }
 
 #if defined(SMESH_ENABLE_MPI)
+void Exchange::move_to_device() {
+#if defined(SMESH_ENABLE_CUDA)
+  // Where the run enabled it, peers on this node through NCCL and the others through
+  // GPU-aware MPI: NCCL is the faster within a node and not to be trusted between nodes
+  // (smesh_device_communicator.hpp). A rank with no peer to reach through MPI (one rank, or
+  // only NCCL's peers) hands MPI no device memory and needs no GPU-aware MPI.
+  auto &impl = *impl_;
+  impl.device_comm = impl.comm->device();
+  impl.any_remote = false;
+  for (auto *peers : {&impl.gather_sends, &impl.gather_recvs}) {
+    for (auto &peer : *peers) {
+      peer.on_node = impl.device_comm && impl.device_comm->node_rank(peer.rank) >= 0;
+      impl.any_remote = impl.any_remote || !peer.on_node;
+    }
+  }
+  if (impl.any_remote && !mpi_takes_device_memory()) {
+    SMESH_ERROR("Exchange: a device exchange with ranks on other nodes needs "
+                "GPU-aware MPI, which this MPI does not provide (with Cray MPICH: "
+                "MPICH_GPU_SUPPORT_ENABLED=1; with chipStar: CHIP_BE=level0 and MPICH's Level "
+                "Zero support, or SMESH_MPI_GPU_SUPPORT=1)\n");
+  }
+  impl.execution_space = EXECUTION_SPACE_DEVICE;
+  impl.device_sparse_idx = to_device(impl.sparse_idx);
+  if (impl.import_idx) impl.device_import_idx = to_device(impl.import_idx);
+#else
+  SMESH_ERROR("Exchange: a device exchange in a build without CUDA\n");
+#endif
+}
+
 std::shared_ptr<Exchange> Exchange::create(
     const std::shared_ptr<Communicator> &comm,
     const ExchangeScope exchange_scope, const ptrdiff_t n_local_nodes,
     const ptrdiff_t n_owned_nodes, const int *const node_owner,
-    const ptrdiff_t *const node_offsets, const idx_t *const ghosts) {
+    const ptrdiff_t *const node_offsets, const idx_t *const ghosts,
+    const ExecutionSpace execution_space) {
   int size = comm->size();
   auto ret = std::make_shared<Exchange>(comm);
   ret->impl_->exchange_scope = exchange_scope;
@@ -448,6 +449,7 @@ std::shared_ptr<Exchange> Exchange::create(
   SMESH_MPI_CATCH(MPI_Comm_dup(comm->get(), &ret->impl_->gather_comm));
   hold_gather(ret->impl_.get());
 
+  if (execution_space == EXECUTION_SPACE_DEVICE) ret->move_to_device();
   return ret;
 }
 #endif
