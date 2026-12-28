@@ -398,6 +398,23 @@ public:
   }
 };
 
+// The elements per pack by default, `most` at most. Threads share the packs out, and a count that they divide leaves
+// none waiting: multiples of 144 suit 12, 16, 18, 24, 36, 48 and 72 threads. Not the threads of this run: the packs
+// number the nodes. Measured on Grace with 72 and 36 threads (HEX8, TET4, TET10; 0.07 to 8.5 million unknowns), 288
+// is within a few percent of the best count, where as few packs as possible were up to 8 times slower.
+// In whole blocks of the kernels' 16 lanes: the rest of a block is slower, and rounds differently.
+static ptrdiff_t shareable_pack_size(const ptrdiff_t n_elements, const ptrdiff_t most) {
+  constexpr ptrdiff_t shared_by = 144, enough = 2 * shared_by, lanes = 16, fewest_elements = 4 * lanes;
+  if (most < lanes) {
+    return most;
+  }
+  const ptrdiff_t whole = most / lanes * lanes;
+  const ptrdiff_t needed = (n_elements + whole - 1) / whole;
+  const ptrdiff_t packs = std::max(enough, (needed + shared_by - 1) / shared_by * shared_by);
+  const ptrdiff_t size = (n_elements + packs - 1) / packs;
+  return std::min(whole, std::max(fewest_elements, (size + lanes - 1) / lanes * lanes));
+}
+
 template <typename pack_idx_t> class PackedMesh<pack_idx_t>::Impl {
 public:
   static const ptrdiff_t max_nodes_per_pack =
@@ -473,21 +490,20 @@ public:
         continue;
       }
 
-      packed_block->n_packs =
-          (n_packed * block->n_nodes_per_element() +
-           max_nodes_per_pack - 1) /
-          max_nodes_per_pack;
-      packed_block->elements_per_pack =
-          (n_packed + packed_block->n_packs - 1) /
-          packed_block->n_packs;
-
       if (SMESH_ELEMENTS_PER_PACK) {
-        packed_block->elements_per_pack =
-            std::min(packed_block->elements_per_pack, SMESH_ELEMENTS_PER_PACK);
-        packed_block->n_packs =
-            (n_packed + packed_block->elements_per_pack - 1) /
-            packed_block->elements_per_pack;
+        // As few packs as the index type allows, of this size at most.
+        const ptrdiff_t needed = (n_packed * block->n_nodes_per_element() +
+                                  max_nodes_per_pack - 1) /
+                                 max_nodes_per_pack;
+        packed_block->elements_per_pack = std::min(
+            (n_packed + needed - 1) / needed, SMESH_ELEMENTS_PER_PACK);
+      } else {
+        packed_block->elements_per_pack = shareable_pack_size(
+            n_packed, max_nodes_per_pack / block->n_nodes_per_element());
       }
+      // None of them empty.
+      packed_block->n_packs = (n_packed + packed_block->elements_per_pack - 1) /
+                              packed_block->elements_per_pack;
 
       assert(packed_block->elements_per_pack * block->n_nodes_per_element() <=
              max_nodes_per_pack);

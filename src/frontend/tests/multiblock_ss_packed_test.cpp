@@ -1159,6 +1159,31 @@ static int test_wedge_pyramid_ss_sideset() {
     return SMESH_TEST_SUCCESS;
 }
 
+// By default as many packs as threads share evenly, none of them empty, on a mesh of any size.
+static int test_default_number_of_packs() {
+    for (const int n : {1, 3, 9, 26, 27, 40, 70}) {
+        auto            mesh       = Mesh::create_hex8_cube(Communicator::self(), n, n, n);
+        const ptrdiff_t n_elements = mesh->n_elements();
+        for (const int pack_size : {0, 100}) {
+            auto            packed = PackedMesh<uint16_t>::create(mesh, {}, false, pack_size);
+            const ptrdiff_t packs = packed->n_packs(0), size = packed->n_elements_per_pack(0);
+            SMESH_TEST_ASSERT(packs * size >= n_elements);
+            SMESH_TEST_ASSERT((packs - 1) * size < n_elements);
+            SMESH_TEST_ASSERT(size * 8 <= 65536);
+            if (pack_size) {
+                SMESH_TEST_ASSERT(size <= pack_size);
+            } else {
+                SMESH_TEST_ASSERT(size % 16 == 0 && size >= 64);
+                SMESH_TEST_ASSERT(packs <= 288 && (packs > 230 || size == 64));
+            }
+            const auto owned = packed->owned_nodes_ptr(0)->data();
+            for (ptrdiff_t p = 0; p < packs; ++p) SMESH_TEST_ASSERT(owned[p] <= owned[p + 1]);
+            SMESH_TEST_ASSERT(owned[packs] == mesh->n_nodes());
+        }
+    }
+    return SMESH_TEST_SUCCESS;
+}
+
 int main(int argc, char *argv[]) {
     SMESH_UNIT_TEST_INIT(argc, argv);
     SMESH_RUN_TEST(test_checkerboard_to_semistructured);
@@ -1176,6 +1201,7 @@ int main(int argc, char *argv[]) {
     SMESH_RUN_TEST(test_quadshell4_to_semistructured);
     SMESH_RUN_TEST(test_packed_checkerboard);
     SMESH_RUN_TEST(test_packed_hex8_tet4);
+    SMESH_RUN_TEST(test_default_number_of_packs);
     SMESH_RUN_TEST(test_hex8_ss_sideset_surface_multiblock);
     SMESH_RUN_TEST(test_tet4_ss_sideset_surface_multiblock);
     SMESH_RUN_TEST(test_mixed_hex_tet_ss_sideset_surfaces_separate);
