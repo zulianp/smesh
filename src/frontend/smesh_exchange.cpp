@@ -88,8 +88,7 @@ static bool chipstar_runs_on_level_zero() {
 }
 #endif
 
-// Whether this MPI moves device memory, at run time.
-static bool mpi_takes_device_memory() {
+bool Exchange::mpi_takes_device_memory() {
 #if defined(CRAY_MPICH_VERSION)
   // Cray MPICH's MPIX queries answer 0 whether or not its GPU support is on (8.1.30 on Alps,
   // where device-to-device messages then arrive intact); the support is its environment's.
@@ -120,6 +119,8 @@ static bool mpi_takes_device_memory() {
   return false;
 #endif
 }
+#else
+bool Exchange::mpi_takes_device_memory() { return false; }
 #endif
 
 #if defined(SMESH_ENABLE_MPI)

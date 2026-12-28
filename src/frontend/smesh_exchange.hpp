@@ -40,6 +40,9 @@ public:
          const ptrdiff_t *const node_offsets, const idx_t *const ghosts,
          const ExecutionSpace execution_space = EXECUTION_SPACE_HOST);
 #endif
+  /// Whether this MPI sends and receives device memory, at run time.
+  static bool mpi_takes_device_memory();
+
   Exchange(const std::shared_ptr<Communicator> &comm);
   ~Exchange();
 
